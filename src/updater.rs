@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use log::{info, warn};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -12,11 +13,19 @@ const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 
 const ALLOWED_RELEASE_HOST: &str = "github.com";
 const ALLOWED_RELEASE_PATH_PREFIX: &str = "/Breeze141all/hawk-terminal/releases/download/";
-const ALLOWED_SITE_HOST: &str = "breeze141all.github.io";
-const ALLOWED_SITE_PATH_PREFIX: &str = "/hawk-site/";
 
-/// Accepts only HTTPS URLs that point to this project's own GitHub release or site assets.
+/// Pinned Ed25519 public key verifying `version.json` release manifests.
+pub const RELEASE_SIGNING_PUBLIC_KEY: [u8; 32] = [
+    183, 24, 74, 188, 64, 116, 51, 208, 10, 40, 132, 142, 31, 55, 30, 53, 73, 116, 188, 185, 167,
+    125, 33, 11, 198, 226, 30, 12, 220, 163, 224, 109,
+];
+
+/// Accepts only HTTPS URLs pointing to this project's own GitHub Releases assets,
+/// rejecting credentialed URLs and path-traversal segments.
 pub fn validate_download_url(raw: &str) -> Result<(), String> {
+    if raw.contains('\\') || raw.contains("..") || raw.to_ascii_lowercase().contains("%2e") {
+        return Err("Download URL contains forbidden path traversal characters".to_string());
+    }
     let url = url::Url::parse(raw).map_err(|e| format!("Invalid download URL: {e}"))?;
     if url.scheme() != "https" {
         return Err(format!("Download URL must use https, got {}", url.scheme()));
@@ -25,16 +34,76 @@ pub fn validate_download_url(raw: &str) -> Result<(), String> {
         return Err("Download URL must not contain credentials".to_string());
     }
     let host = url.host_str().unwrap_or_default();
-    let allowed = (host == ALLOWED_RELEASE_HOST
-        && url.path().starts_with(ALLOWED_RELEASE_PATH_PREFIX))
-        || (host == ALLOWED_SITE_HOST && url.path().starts_with(ALLOWED_SITE_PATH_PREFIX));
-    if allowed {
+    if host == ALLOWED_RELEASE_HOST && url.path().starts_with(ALLOWED_RELEASE_PATH_PREFIX) {
         Ok(())
     } else {
         Err(format!(
             "Download URL is not an official release location: {host}"
         ))
     }
+}
+
+/// Validates and parses a release version string, rejecting path separators or traversal.
+pub fn validate_release_version(raw: &str) -> Result<Version, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(format!("Invalid release version string: {raw:?}"));
+    }
+    parse_version(trimmed).ok_or_else(|| format!("Invalid semver release version: {raw:?}"))
+}
+
+/// Canonical payload signed by the release CI Ed25519 key.
+pub fn release_signing_payload(version: &Version, download_url: &str, sha256_hex: &str) -> String {
+    format!("{version}\n{download_url}\n{sha256_hex}")
+}
+
+/// Verifies a release manifest's Ed25519 signature against the provided 32-byte public key.
+pub fn verify_release_signature_with_key(
+    release: &RemoteRelease,
+    public_key_bytes: &[u8; 32],
+) -> Result<(), String> {
+    let version = validate_release_version(&release.version)?;
+    validate_download_url(&release.download_url)?;
+    let sha256_hex = release
+        .sha256
+        .as_deref()
+        .and_then(normalize_sha256)
+        .ok_or_else(|| "Release manifest has no valid sha256; refusing to install".to_string())?;
+
+    let sig_b64 = release
+        .signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Release manifest has no signature; refusing to install".to_string())?;
+
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(sig_b64)
+        .map_err(|e| format!("Release signature is not valid base64: {e}"))?;
+
+    if sig_bytes.len() != 64 {
+        return Err(format!(
+            "Release signature has invalid length {} (expected 64 bytes)",
+            sig_bytes.len()
+        ));
+    }
+
+    let payload = release_signing_payload(&version, &release.download_url, &sha256_hex);
+    let public_key =
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key_bytes);
+
+    public_key
+        .verify(payload.as_bytes(), &sig_bytes)
+        .map_err(|_| "Release manifest Ed25519 signature verification failed".to_string())
+}
+
+/// Verifies a release manifest using the pinned compile-time Ed25519 public key.
+pub fn verify_release_signature(release: &RemoteRelease) -> Result<(), String> {
+    verify_release_signature_with_key(release, &RELEASE_SIGNING_PUBLIC_KEY)
 }
 
 /// Parses a SHA-256 hex digest (64 hex chars, case-insensitive) into canonical lowercase form.
@@ -92,8 +161,25 @@ fn finalize_download(
     if final_path.exists() {
         let _ = std::fs::remove_file(final_path);
     }
-    std::fs::rename(tmp_path, final_path)
-        .map_err(|e| format!("Failed to finalize installer file: {e}"))
+    if let Err(e) = std::fs::rename(tmp_path, final_path) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(format!("Failed to finalize installer file: {e}"));
+    }
+    Ok(())
+}
+
+/// Removes stale temporary installer downloads from the private updates directory.
+pub fn cleanup_stale_updates() {
+    let updates_dir = data::data_path(Some("updates"));
+    let Ok(entries) = std::fs::read_dir(&updates_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +190,8 @@ pub struct RemoteRelease {
     pub download_url: String,
     pub direct_site_url: Option<String>,
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +255,7 @@ pub async fn check_for_updates() -> Result<Option<RemoteRelease>, String> {
 
     let current_version = env!("CARGO_PKG_VERSION");
     if is_newer_version(current_version, &release.version) {
+        verify_release_signature(&release)?;
         info!(
             "Newer version available: v{} (current is v{})",
             release.version, current_version
@@ -238,7 +327,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Downloads the release installer asynchronously to a temporary directory.
+/// Downloads the release installer asynchronously into a private user-owned updates directory.
 /// Emits progress callback updates.
 pub async fn download_installer_file<F>(
     release: RemoteRelease,
@@ -250,42 +339,26 @@ where
 {
     use tokio::io::AsyncWriteExt;
 
-    // Refuse to download anything we cannot verify afterwards.
+    let canonical_version = validate_release_version(&release.version)?;
+    verify_release_signature(&release)?;
+
     let expected_sha256 = release
         .sha256
         .as_deref()
         .and_then(normalize_sha256)
         .ok_or_else(|| "Release manifest has no valid sha256; refusing to install".to_string())?;
     validate_download_url(&release.download_url)?;
-    if let Some(fallback) = &release.direct_site_url {
-        validate_download_url(fallback)?;
-    }
 
     let client = reqwest::Client::builder()
         .user_agent(format!("HawkTerminal/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-    // Try primary download url first, fallback to direct site url if present
-    let download_url = release.download_url.clone();
-    let mut response = match client.get(&download_url).send().await {
-        Ok(resp) if resp.status().is_success() => resp,
-        first_err => {
-            if let Some(ref fallback) = release.direct_site_url {
-                warn!(
-                    "Primary download URL failed ({:?}), trying direct site URL...",
-                    first_err
-                );
-                client
-                    .get(fallback)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Download request failed: {e}"))?
-            } else {
-                return Err(format!("Download request failed: {:?}", first_err));
-            }
-        }
-    };
+    let mut response = client
+        .get(&release.download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Download request failed: {e}"))?;
 
     if !response.status().is_success() {
         return Err(format!("Download failed with HTTP {}", response.status()));
@@ -295,46 +368,62 @@ where
     if total_bytes.is_some_and(|total| total > MAX_INSTALLER_BYTES) {
         return Err("Installer is unexpectedly large; refusing to download".to_string());
     }
-    let temp_dir = std::env::temp_dir();
-    let file_name = format!("hawk-terminal-setup-v{}.exe", release.version);
-    let final_path = temp_dir.join(file_name);
-    let tmp_path = temp_dir.join(format!("hawk-setup-v{}.tmp", release.version));
+
+    let updates_dir = data::data_path(Some("updates"));
+    tokio::fs::create_dir_all(&updates_dir)
+        .await
+        .map_err(|e| format!("Failed to create updates directory: {e}"))?;
+
+    let file_name = format!("hawk-terminal-setup-v{canonical_version}.exe");
+    let final_path = updates_dir.join(file_name);
+    let tmp_path = updates_dir.join(format!("hawk-setup-{}.tmp", uuid::Uuid::new_v4()));
 
     let mut file = tokio::fs::File::create(&tmp_path)
         .await
         .map_err(|e| format!("Failed to create temp installer file: {e}"))?;
 
     let mut downloaded: u64 = 0;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("Error downloading chunk: {e}"))?
-    {
-        if cancel_flag.load(Ordering::Relaxed) {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err("Download cancelled by user".to_string());
-        }
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err("Download cancelled by user".to_string());
+                }
 
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("Failed writing to installer file: {e}"))?;
+                if let Err(e) = file.write_all(&chunk).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(format!("Failed writing to installer file: {e}"));
+                }
 
-        downloaded += chunk.len() as u64;
-        if downloaded > MAX_INSTALLER_BYTES {
-            drop(file);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err("Installer exceeded the maximum allowed size".to_string());
+                downloaded += chunk.len() as u64;
+                if downloaded > MAX_INSTALLER_BYTES {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err("Installer exceeded the maximum allowed size".to_string());
+                }
+                let progress = match total_bytes {
+                    Some(total) if total > 0 => (downloaded as f32 / total as f32).min(1.0),
+                    _ => 0.0,
+                };
+                on_progress(progress, downloaded, total_bytes);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("Error downloading chunk: {e}"));
+            }
         }
-        let progress = match total_bytes {
-            Some(total) if total > 0 => (downloaded as f32 / total as f32).min(1.0),
-            _ => 0.0,
-        };
-        on_progress(progress, downloaded, total_bytes);
     }
 
-    file.flush()
-        .await
-        .map_err(|e| format!("Failed to flush installer file: {e}"))?;
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!("Failed to flush installer file: {e}"));
+    }
     drop(file);
 
     {
@@ -348,8 +437,14 @@ where
     Ok(final_path)
 }
 
-/// Spawns the installer executable and exits the current process.
-pub fn execute_installer_and_exit(installer_path: &Path) -> Result<(), String> {
+/// Re-verifies the installer checksum immediately before launching, closing the TOCTOU window,
+/// then spawns the installer executable and exits the current process.
+pub fn execute_installer_and_exit(
+    installer_path: &Path,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    verify_installer_checksum(installer_path, expected_sha256)?;
+
     #[cfg(target_os = "windows")]
     {
         info!("Spawning installer at {:?}", installer_path);
@@ -378,7 +473,6 @@ pub fn execute_installer_and_exit(installer_path: &Path) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = installer_path;
         Ok(())
     }
 }
@@ -386,6 +480,8 @@ pub fn execute_installer_and_exit(installer_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     #[test]
     fn test_version_parsing_and_comparison() {
@@ -406,6 +502,22 @@ mod tests {
         dir
     }
 
+    fn test_keypair() -> (Ed25519KeyPair, [u8; 32]) {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        (kp, pub_bytes)
+    }
+
+    fn sign_release(kp: &Ed25519KeyPair, release: &mut RemoteRelease) {
+        let ver = validate_release_version(&release.version).unwrap();
+        let sha = normalize_sha256(release.sha256.as_deref().unwrap()).unwrap();
+        let payload = release_signing_payload(&ver, &release.download_url, &sha);
+        let sig = kp.sign(payload.as_bytes());
+        release.signature = Some(base64::engine::general_purpose::STANDARD.encode(sig.as_ref()));
+    }
+
     #[test]
     fn test_download_url_accepts_official_locations() {
         assert!(
@@ -414,23 +526,20 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(
-            validate_download_url(
-                "https://breeze141all.github.io/hawk-site/hawk-terminal-setup.exe"
-            )
-            .is_ok()
-        );
     }
 
     #[test]
     fn test_download_url_rejects_untrusted_locations() {
         for bad in [
+            "https://breeze141all.github.io/hawk-site/hawk-terminal-setup.exe",
             "http://github.com/Breeze141all/hawk-terminal/releases/download/v1/x.exe",
             "https://evil.example.com/hawk.exe",
             "https://github.com.evil.com/Breeze141all/hawk-terminal/releases/download/v1/x.exe",
             "https://github.com@evil.com/Breeze141all/hawk-terminal/releases/download/v1/x.exe",
             "https://user:pw@github.com/Breeze141all/hawk-terminal/releases/download/v1/x.exe",
             "https://github.com/attacker/hawk-terminal/releases/download/v1/x.exe",
+            "https://github.com/Breeze141all/hawk-terminal/releases/download/../../evil/x.exe",
+            "https://github.com/Breeze141all/hawk-terminal/releases/download/%2e%2e/evil/x.exe",
             "https://breeze141all.github.io/other-site/x.exe",
             "file:///C:/Windows/System32/calc.exe",
             "not a url",
@@ -504,6 +613,50 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[test]
+    fn test_ed25519_release_signature_verification() {
+        let (kp, pub_key) = test_keypair();
+        let (_, other_pub_key) = test_keypair();
+
+        let mut release = release_with(
+            Some(ABC_SHA256),
+            "https://github.com/Breeze141all/hawk-terminal/releases/download/v9.9.9/hawk-terminal-x86_64-setup.exe",
+        );
+        sign_release(&kp, &mut release);
+
+        assert!(verify_release_signature_with_key(&release, &pub_key).is_ok());
+
+        // Wrong public key must fail
+        assert!(verify_release_signature_with_key(&release, &other_pub_key).is_err());
+
+        // Tampered version must fail
+        let mut tampered_ver = release.clone();
+        tampered_ver.version = "9.9.10".into();
+        assert!(verify_release_signature_with_key(&tampered_ver, &pub_key).is_err());
+
+        // Tampered download URL must fail
+        let mut tampered_url = release.clone();
+        tampered_url.download_url =
+            "https://github.com/Breeze141all/hawk-terminal/releases/download/v9.9.9/other.exe"
+                .into();
+        assert!(verify_release_signature_with_key(&tampered_url, &pub_key).is_err());
+
+        // Tampered sha256 must fail
+        let mut tampered_sha = release.clone();
+        tampered_sha.sha256 = Some("0".repeat(64));
+        assert!(verify_release_signature_with_key(&tampered_sha, &pub_key).is_err());
+
+        // Missing signature must fail
+        let mut missing_sig = release.clone();
+        missing_sig.signature = None;
+        assert!(verify_release_signature_with_key(&missing_sig, &pub_key).is_err());
+
+        // Invalid base64 signature must fail
+        let mut bad_b64 = release;
+        bad_b64.signature = Some("not!valid!b64".into());
+        assert!(verify_release_signature_with_key(&bad_b64, &pub_key).is_err());
+    }
+
     fn release_with(sha256: Option<&str>, url: &str) -> RemoteRelease {
         RemoteRelease {
             version: "9.9.9".into(),
@@ -512,11 +665,12 @@ mod tests {
             download_url: url.into(),
             direct_site_url: None,
             sha256: sha256.map(String::from),
+            signature: None,
         }
     }
 
     #[tokio::test]
-    async fn test_download_refuses_release_without_checksum() {
+    async fn test_download_refuses_release_without_checksum_or_signature() {
         let release = release_with(
             None,
             "https://github.com/Breeze141all/hawk-terminal/releases/download/v9.9.9/x.exe",
@@ -524,7 +678,7 @@ mod tests {
         let err = download_installer_file(release, |_, _, _| {}, Arc::new(AtomicBool::new(false)))
             .await
             .unwrap_err();
-        assert!(err.contains("sha256"));
+        assert!(err.contains("sha256") || err.contains("signature"));
     }
 
     #[tokio::test]
@@ -534,5 +688,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("official release location"));
+    }
+
+    #[tokio::test]
+    async fn test_download_refuses_malicious_release_versions() {
+        for bad_ver in ["../evil", "0.9.9\\..\\evil", "1.0.0/evil", ""] {
+            let mut release = release_with(
+                Some(ABC_SHA256),
+                "https://github.com/Breeze141all/hawk-terminal/releases/download/v9.9.9/x.exe",
+            );
+            release.version = bad_ver.into();
+            let err =
+                download_installer_file(release, |_, _, _| {}, Arc::new(AtomicBool::new(false)))
+                    .await
+                    .unwrap_err();
+            assert!(
+                err.contains("version"),
+                "unexpected error for {bad_ver:?}: {err}"
+            );
+        }
     }
 }

@@ -1630,9 +1630,78 @@ pub fn encode_footprint_datapoints(datapoints: &[(u64, KlineDataPoint)]) -> Vec<
     lz4_flex::compress_prepend_size(&raw)
 }
 
+const MAX_DECOMPRESSED_FOOTPRINT_BYTES: usize = 256 * 1024 * 1024;
+const LZ4_MAX_EXPANSION: usize = 255;
+
+struct ByteCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let end = self
+            .pos
+            .checked_add(N)
+            .ok_or_else(|| "Buffer offset overflow".to_string())?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or_else(|| "Unexpected EOF in footprint cache".to_string())?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_bytes::<1>()?[0])
+    }
+
+    fn read_u16_le(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.read_bytes::<2>()?))
+    }
+
+    fn read_u32_le(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.read_bytes::<4>()?))
+    }
+
+    fn read_u64_le(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.read_bytes::<8>()?))
+    }
+
+    fn read_i64_le(&mut self) -> Result<i64, String> {
+        Ok(i64::from_le_bytes(self.read_bytes::<8>()?))
+    }
+
+    fn read_f32_le(&mut self) -> Result<f32, String> {
+        Ok(f32::from_le_bytes(self.read_bytes::<4>()?))
+    }
+}
+
 pub fn decode_footprint_datapoints(
     compressed: &[u8],
 ) -> Result<Vec<(u64, KlineDataPoint)>, String> {
+    let claimed_size = compressed
+        .first_chunk::<4>()
+        .map(|b| u32::from_le_bytes(*b) as usize)
+        .ok_or_else(|| "Footprint cache data too short".to_string())?;
+    if claimed_size > MAX_DECOMPRESSED_FOOTPRINT_BYTES
+        || claimed_size > compressed.len().saturating_mul(LZ4_MAX_EXPANSION)
+    {
+        return Err(format!(
+            "Footprint cache claims implausible decompressed size: {claimed_size} bytes"
+        ));
+    }
+
     let decompressed = lz4_flex::decompress_size_prepended(compressed)
         .map_err(|e| format!("Decompress footprint cache failed: {e}"))?;
 
@@ -1640,71 +1709,45 @@ pub fn decode_footprint_datapoints(
         return Err("Footprint cache data too short".into());
     }
 
-    if &decompressed[0..4] != FOOTPRINT_CACHE_MAGIC {
+    let mut cur = ByteCursor::new(&decompressed);
+    let magic = cur.read_bytes::<4>()?;
+    if &magic != FOOTPRINT_CACHE_MAGIC {
         return Err("Footprint cache magic mismatch".into());
     }
 
-    let _version = u16::from_le_bytes(decompressed[4..6].try_into().unwrap());
-    let count = u32::from_le_bytes(decompressed[6..10].try_into().unwrap()) as usize;
+    let _version = cur.read_u16_le()?;
+    let count = cur.read_u32_le()? as usize;
 
     const MIN_CANDLE_HEADER_BYTES: usize = 66;
-    let max_possible_count = decompressed.len().saturating_sub(10) / MIN_CANDLE_HEADER_BYTES;
+    let max_possible_count = cur.remaining() / MIN_CANDLE_HEADER_BYTES;
     if count > max_possible_count {
         return Err(format!(
             "Corrupt footprint cache: count {count} exceeds buffer bounds"
         ));
     }
 
-    let mut cursor = 10;
     let mut datapoints = Vec::with_capacity(count);
 
     for _ in 0..count {
-        if cursor + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 4 + 1 + 8 + 8 + 1 > decompressed.len() {
-            return Err("Unexpected EOF in candle header".into());
-        }
+        let timestamp = cur.read_u64_le()?;
+        let kline_time = cur.read_u64_le()?;
+        let open_units = cur.read_i64_le()?;
+        let high_units = cur.read_i64_le()?;
+        let low_units = cur.read_i64_le()?;
+        let close_units = cur.read_i64_le()?;
+        let vol_buy = cur.read_f32_le()?;
+        let vol_sell = cur.read_f32_le()?;
+        let trades_fetched = cur.read_u8()? != 0;
 
-        let timestamp = u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let kline_time = u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let open_units = i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let high_units = i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let low_units = i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let close_units = i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let vol_buy = f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-        cursor += 4;
-        let vol_sell = f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-        cursor += 4;
-        let trades_fetched = decompressed[cursor] != 0;
-        cursor += 1;
-
-        let first_t = u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let last_t = u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-
-        let has_poc = decompressed[cursor] != 0;
-        cursor += 1;
+        let first_t = cur.read_u64_le()?;
+        let last_t = cur.read_u64_le()?;
+        let has_poc = cur.read_u8()? != 0;
 
         let poc = if has_poc {
-            if cursor + 8 + 4 + 1 + 8 > decompressed.len() {
-                return Err("Unexpected EOF in POC".into());
-            }
-            let poc_price_units =
-                i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-            let poc_volume =
-                f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-            cursor += 4;
-            let npoc_tag = decompressed[cursor];
-            cursor += 1;
-            let npoc_filled_at =
-                u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
+            let poc_price_units = cur.read_i64_le()?;
+            let poc_volume = cur.read_f32_le()?;
+            let npoc_tag = cur.read_u8()?;
+            let npoc_filled_at = cur.read_u64_le()?;
 
             let status = match npoc_tag {
                 1 => NPoc::Naked,
@@ -1723,15 +1766,10 @@ pub fn decode_footprint_datapoints(
             None
         };
 
-        if cursor + 4 > decompressed.len() {
-            return Err("Unexpected EOF in clusters count".into());
-        }
-        let clusters_count =
-            u32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap()) as usize;
-        cursor += 4;
+        let clusters_count = cur.read_u32_le()? as usize;
 
         const CLUSTER_RECORD_SIZE: usize = 40;
-        if clusters_count > (decompressed.len() - cursor) / CLUSTER_RECORD_SIZE {
+        if clusters_count > cur.remaining() / CLUSTER_RECORD_SIZE {
             return Err("Corrupted cache: clusters count exceeds available buffer".into());
         }
 
@@ -1739,28 +1777,13 @@ pub fn decode_footprint_datapoints(
         trades_map.reserve(clusters_count);
 
         for _ in 0..clusters_count {
-            if cursor + 8 + 4 + 4 + 8 + 8 + 4 + 4 > decompressed.len() {
-                return Err("Unexpected EOF in cluster entry".into());
-            }
-            let price_units =
-                i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-            let buy_qty = f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-            cursor += 4;
-            let sell_qty = f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-            cursor += 4;
-            let first_time =
-                u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-            let last_time =
-                u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-            let buy_count =
-                u32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap()) as usize;
-            cursor += 4;
-            let sell_count =
-                u32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap()) as usize;
-            cursor += 4;
+            let price_units = cur.read_i64_le()?;
+            let buy_qty = cur.read_f32_le()?;
+            let sell_qty = cur.read_f32_le()?;
+            let first_time = cur.read_u64_le()?;
+            let last_time = cur.read_u64_le()?;
+            let buy_count = cur.read_u32_le()? as usize;
+            let sell_count = cur.read_u32_le()? as usize;
 
             trades_map.insert(
                 Price { units: price_units },
@@ -2453,5 +2476,59 @@ mod tests {
 
         let _ = std::fs::remove_file(&target_path);
         let _ = std::fs::remove_dir(&temp_dir);
+    }
+
+    #[test]
+    fn test_decode_footprint_rejects_lz4_size_prefix_bomb() {
+        let bomb: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+        let err = decode_footprint_datapoints(&bomb).unwrap_err();
+        assert!(
+            err.contains("implausible decompressed size"),
+            "unexpected err: {err}"
+        );
+
+        let too_short: [u8; 3] = [1, 2, 3];
+        assert!(decode_footprint_datapoints(&too_short).is_err());
+    }
+
+    #[test]
+    fn test_decode_footprint_rejects_every_truncation_boundary() {
+        let mut dp = KlineDataPoint {
+            kline: Kline {
+                time: 1_726_210_800_000,
+                open: Price::from_f32(58000.0),
+                high: Price::from_f32(58500.0),
+                low: Price::from_f32(57900.0),
+                close: Price::from_f32(58300.0),
+                volume: (15.5, 12.3),
+            },
+            footprint: KlineTrades::new(),
+            trades_fetched: true,
+        };
+        dp.footprint.add_trade_to_nearest_bin(
+            &Trade {
+                time: 1_726_210_800_100,
+                is_sell: false,
+                price: Price::from_f32(58000.0),
+                qty: 10.0,
+            },
+            PriceStep::from_f32(100.0),
+        );
+        dp.calculate_poc();
+        dp.set_poc_status(NPoc::Filled {
+            at: 1_726_214_400_000,
+        });
+
+        let encoded = encode_footprint_datapoints(&[(1_726_210_800_000, dp)]);
+        let raw = lz4_flex::decompress_size_prepended(&encoded).unwrap();
+
+        for prefix_len in 0..raw.len() {
+            let truncated = lz4_flex::compress_prepend_size(&raw[..prefix_len]);
+            assert!(
+                decode_footprint_datapoints(&truncated).is_err(),
+                "prefix_len={prefix_len} of {} must fail cleanly",
+                raw.len()
+            );
+        }
     }
 }

@@ -44,6 +44,7 @@ enum AppScreen {
 fn main() {
     logger::setup(cfg!(debug_assertions)).expect("Failed to initialize logger");
     let _ = data::chart::kline::indicators::loader::initialize_indicator_catalog();
+    updater::cleanup_stale_updates();
 
     let _ = iced::daemon(HawkTerminal::new, HawkTerminal::update, HawkTerminal::view)
         .settings(iced::Settings {
@@ -971,6 +972,7 @@ impl HawkTerminal {
                                 download_url: String::new(),
                                 direct_site_url: None,
                                 sha256: None,
+                                signature: None,
                             },
                         };
                         self.updater_status = updater::UpdateStatus::ReadyToInstall {
@@ -992,7 +994,13 @@ impl HawkTerminal {
                 return Task::none();
             }
             Message::InstallUpdateAndRestart(path) => {
-                if let Err(e) = updater::execute_installer_and_exit(&path) {
+                let expected_sha256 = match &self.updater_status {
+                    updater::UpdateStatus::ReadyToInstall { release, .. } => {
+                        release.sha256.clone().unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                if let Err(e) = updater::execute_installer_and_exit(&path, &expected_sha256) {
                     self.notifications
                         .push(Toast::error(format!("Помилка запуску інсталятора: {e}")));
                     self.updater_status = updater::UpdateStatus::Error(e);

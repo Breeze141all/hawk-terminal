@@ -1,7 +1,7 @@
 name: "Build Multiplatform & Release"
 
 permissions:
-  contents: write
+  contents: read
 
 on:
   workflow_dispatch:
@@ -25,7 +25,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -34,7 +34,7 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libasound2-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Run cargo test
         run: cargo test --workspace --locked --no-fail-fast
@@ -45,10 +45,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
@@ -56,7 +56,7 @@ jobs:
         run: bash scripts/build-macos.sh universal
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hawk-terminal-universal-macos
           path: target/release/hawk-terminal-universal-macos.tar.gz
@@ -67,7 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux system dependencies
         run: |
@@ -82,7 +82,7 @@ jobs:
             libxcb-render0-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: x86_64-unknown-linux-gnu
 
@@ -90,7 +90,7 @@ jobs:
         run: bash scripts/package-linux.sh package x86_64
 
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hawk-terminal-x86_64-linux
           path: target/release/hawk-terminal-x86_64-linux.tar.gz
@@ -101,10 +101,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: x86_64-pc-windows-msvc
 
@@ -119,7 +119,7 @@ jobs:
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 
       - name: Upload Windows setup artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hawk-terminal-windows-setup
           path: target/installer/hawk-terminal-x86_64-setup.exe
@@ -127,17 +127,28 @@ jobs:
   create-release:
     name: Publish GitHub Release
     needs: [build-macos, build-linux, build-windows]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     env:
       # Job-level so the `if:` of the site-update step below can see it
       # (a step's own `env:` is not visible to that step's `if:`).
       SITE_DEPLOY_TOKEN: ${{ secrets.SITE_DEPLOY_TOKEN }}
+      RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
+      - name: Validate release tag
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid RELEASE_TAG format: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download all built artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
 
@@ -151,12 +162,12 @@ jobs:
           ls -la
 
       - name: Create or Update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: Hawk Terminal ${{ github.event.inputs.tag || github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Hawk Terminal ${{ env.RELEASE_TAG }}
           draft: false
           prerelease: false
           files: |
@@ -165,30 +176,52 @@ jobs:
       - name: Update hawk-site version.json
         if: env.SITE_DEPLOY_TOKEN != ''
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid RELEASE_TAG format" >&2
+            exit 1
+          fi
+          if [ -z "${RELEASE_SIGNING_KEY}" ]; then
+            echo "RELEASE_SIGNING_KEY secret is required to sign version.json" >&2
+            exit 1
+          fi
+          VERSION="${RELEASE_TAG#v}"
           DATE=$(date -u +%Y-%m-%d)
-          # Installer checksum is mandatory: the in-app updater refuses releases without it.
+          # Installer checksum and Ed25519 signature are mandatory: the in-app updater refuses releases without them.
           SHA256=$(sha256sum final-assets/hawk-terminal-x86_64-setup.exe | cut -d' ' -f1)
+          DOWNLOAD_URL="https://github.com/Breeze141all/hawk-terminal/releases/download/$RELEASE_TAG/hawk-terminal-x86_64-setup.exe"
+
+          KEY_FILE=$(mktemp)
+          PAYLOAD_FILE=$(mktemp)
+          trap 'rm -f "$KEY_FILE" "$PAYLOAD_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY_FILE"
+          printf '%s\n%s\n%s' "$VERSION" "$DOWNLOAD_URL" "$SHA256" > "$PAYLOAD_FILE"
+          SIGNATURE=$(openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in "$PAYLOAD_FILE" | base64 -w 0)
+          if [ -z "$SIGNATURE" ]; then
+            echo "Failed to sign release payload" >&2
+            exit 1
+          fi
+
           # GitHub Pages serves the gh-pages branch, so that is where version.json must land.
           # Binaries live only in the GitHub Release (ROADMAP #133); the site hosts no installer,
           # so there is no direct_site_url fallback.
-          git clone --branch gh-pages https://x-access-token:${SITE_DEPLOY_TOKEN}@github.com/Breeze141all/hawk-site.git hawk-site-repo
+          git clone --branch gh-pages "https://x-access-token:${SITE_DEPLOY_TOKEN}@github.com/Breeze141all/hawk-site.git" hawk-site-repo
           cd hawk-site-repo
           cat <<EOF > version.json
           {
             "version": "$VERSION",
             "release_date": "$DATE",
             "changelog": [
-              "Hawk Terminal $TAG release"
+              "Hawk Terminal $RELEASE_TAG release"
             ],
-            "download_url": "https://github.com/Breeze141all/hawk-terminal/releases/download/$TAG/hawk-terminal-x86_64-setup.exe",
+            "download_url": "$DOWNLOAD_URL",
             "direct_site_url": null,
-            "sha256": "$SHA256"
+            "sha256": "$SHA256",
+            "signature": "$SIGNATURE"
           }
           EOF
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add version.json
-          git commit -m "chore: bump version to $TAG in version.json" || true
+          git commit -m "chore: bump version to $RELEASE_TAG in version.json" || true
           git push origin gh-pages
