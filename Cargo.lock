@@ -2144,6 +2144,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "tempfile",
  "thiserror 2.0.17",
  "url",
  "uuid",
@@ -2179,6 +2180,7 @@ dependencies = [
  "tokio-rustls",
  "uuid",
  "webpki-roots",
+ "zeroize",
  "zip",
 ]
 
