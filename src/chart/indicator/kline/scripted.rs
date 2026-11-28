@@ -230,7 +230,9 @@ pub fn append_indicator_line_point(
         return;
     }
 
-    let last_run = runs.last_mut().unwrap();
+    let Some(last_run) = runs.last_mut() else {
+        return;
+    };
     if last_run.color == current_color {
         if step_line && let Some((prev_pt, _)) = previous {
             last_run.points.push(Point::new(current_pt.x, prev_pt.y));
@@ -505,8 +507,12 @@ pub fn visible_candle_indices(
 
             let first_key = keys[0];
             let step = ts.interval.to_milliseconds();
-            let first_t = *ts.datapoints.keys().next().unwrap();
-            let last_t = *ts.datapoints.keys().next_back().unwrap();
+            let (Some(&first_t), Some(&last_t)) = (
+                ts.datapoints.keys().next(),
+                ts.datapoints.keys().next_back(),
+            ) else {
+                return Vec::new();
+            };
 
             // O(1) arithmetic index mapping for uniform time series (zero gaps)
             let start_idx = if step > 0
@@ -563,11 +569,11 @@ pub fn draw_scripted_indicator_overlays(
     }
 
     let candle_indices = visible_candle_indices(data_source, earliest, latest);
-    if candle_indices.is_empty() {
+    let (Some(first_idx), Some(last_idx)) = (candle_indices.first(), candle_indices.last()) else {
         return;
-    }
+    };
 
-    let source_range = candle_indices.first().unwrap().0..candle_indices.last().unwrap().0 + 1;
+    let source_range = first_idx.0..last_idx.0 + 1;
 
     for instance in indicator_instances.instances() {
         let def = instance.kind.definition();
@@ -1399,7 +1405,10 @@ mod tests {
                         high: Price::from_f32(105.0),
                         low: Price::from_f32(95.0),
                         close: Price::from_f32(102.0),
-                        volume: (10.0, 10.0),
+                        volume: exchange::VolumeSplit::BuySell {
+                            buy: 10.0,
+                            sell: 10.0,
+                        },
                     },
                     footprint: data::chart::kline::KlineTrades::new(),
                     trades_fetched: true,
@@ -1691,7 +1700,10 @@ mod tests {
                             high: Price::from_f32(105.0),
                             low: Price::from_f32(95.0),
                             close: Price::from_f32(102.0),
-                            volume: (10.0, 10.0),
+                            volume: exchange::VolumeSplit::BuySell {
+                                buy: 10.0,
+                                sell: 10.0,
+                            },
                         },
                         footprint: data::chart::kline::KlineTrades::new(),
                         trades_fetched: true,

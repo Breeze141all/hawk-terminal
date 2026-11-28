@@ -13,21 +13,73 @@ impl DataSources {
     /// Build HTTP client and optionally create a market-data server client
     /// from the persisted network configuration.
     pub fn new(network: &data::Network) -> Self {
-        let server_http = Self::build_server_http_client();
+        let is_loopback = network
+            .server_url
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<url::Url>().ok())
+            .is_some_and(|url| is_loopback_host(&url));
+
+        let allow_insecure = if network.allow_insecure_tls && !is_loopback {
+            log::warn!("Ignoring allow_insecure_tls=true for non-loopback market-data server URL");
+            false
+        } else {
+            network.allow_insecure_tls
+        };
+
+        let server_http = match Self::build_server_http_client(allow_insecure) {
+            Ok(client) => client,
+            Err(e) => {
+                log::error!("Failed to build server HTTP client: {e}");
+                return Self { server: None };
+            }
+        };
+
         let server = ServerClient::from_mode(&server_http, network);
         Self { server }
     }
 
-    fn build_server_http_client() -> reqwest::Client {
-        reqwest::Client::builder()
+    fn build_server_http_client(
+        allow_insecure_tls: bool,
+    ) -> Result<reqwest::Client, reqwest::Error> {
+        let mut builder = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap_or_else(|e| {
-                log::error!("Fatal: failed to build server HTTP client: {e}");
-                panic!("Failed to build server HTTP client: {e}");
-            })
+            .connect_timeout(std::time::Duration::from_secs(10));
+
+        if allow_insecure_tls {
+            log::warn!("Building market-data HTTP client with invalid TLS cert opt-in (loopback)");
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+
+        builder.build()
+    }
+}
+
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Validates that bearer authentication is never sent in plaintext over non-loopback `http://`.
+pub fn validate_auth_transport(url: &url::Url, has_token: bool) -> Result<(), String> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            if has_token && !is_loopback_host(url) {
+                Err(format!(
+                    "Refusing to send Bearer auth token over unencrypted http:// to non-loopback host '{}'",
+                    url.host_str().unwrap_or_default()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        other => Err(format!(
+            "Unsupported market-data server URL scheme: {other}"
+        )),
     }
 }
 
@@ -36,16 +88,29 @@ impl DataSources {
 /// The server is expected to expose a `GET /trades.arrow` endpoint that
 /// returns Arrow IPC streams of trade data. Query parameters:
 /// `venue`, `market`, `symbol`, `from`, `to`, `limit`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerClient {
     base_url: String,
     client: reqwest::Client,
     auth_token: Option<String>,
 }
 
+impl std::fmt::Debug for ServerClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerClient")
+            .field("base_url", &self.base_url)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 impl ServerClient {
     /// Create a new client targeting the given base URL (e.g. `http://127.0.0.1:8080`).
-    /// Trailing slashes are stripped. Returns `None` if the URL is empty or invalid.
+    /// Trailing slashes are stripped. Returns `None` if the URL is empty, invalid,
+    /// or attempts to send a bearer token over non-loopback `http://`.
     pub fn new(
         base_url: &str,
         auth_token: Option<String>,
@@ -57,10 +122,16 @@ impl ServerClient {
             return None;
         }
 
-        let _ = trimmed
+        let parsed = trimmed
             .parse::<url::Url>()
             .map_err(|e| log::warn!("Invalid server base URL '{trimmed}': {e}"))
             .ok()?;
+
+        let has_token = auth_token.as_deref().is_some_and(|t| !t.is_empty());
+        if let Err(reason) = validate_auth_transport(&parsed, has_token) {
+            log::warn!("{reason}");
+            return None;
+        }
 
         Some(Self {
             base_url: trimmed.to_string(),
@@ -69,12 +140,11 @@ impl ServerClient {
         })
     }
 
-    /// Create a client with a default TLS-relaxed reqwest client.
+    /// Create a client with standard TLS verification enabled.
     pub fn from_url(base_url: &str, auth_token: Option<String>) -> Option<Self> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .connect_timeout(std::time::Duration::from_secs(10))
-            .danger_accept_invalid_certs(true)
             .build()
             .ok()?;
         Self::new(base_url, auth_token, client)
@@ -144,6 +214,10 @@ impl ServerClient {
             .query(&[("limit", limit.to_string())]);
 
         if let Some(token) = self.auth_token() {
+            let parsed = url::Url::parse(&url).map_err(|e| {
+                AdapterError::InvalidRequest(format!("Invalid server URL '{url}': {e}"))
+            })?;
+            validate_auth_transport(&parsed, true).map_err(AdapterError::InvalidRequest)?;
             request = request.header("Authorization", format!("Bearer {token}"));
         }
 
@@ -646,8 +720,40 @@ mod tests {
 
         let client =
             ServerClient::from_url("http://127.0.0.1:8080///", Some("token123".to_string()))
-                .expect("Valid URL must succeed");
+                .expect("Valid loopback URL must succeed");
         assert_eq!(client.base_url(), "http://127.0.0.1:8080");
         assert_eq!(client.auth_token(), Some("token123"));
+
+        assert!(
+            ServerClient::from_url("http://localhost:8080", Some("token123".to_string())).is_some()
+        );
+        assert!(
+            ServerClient::from_url("http://[::1]:8080", Some("token123".to_string())).is_some()
+        );
+        assert!(
+            ServerClient::from_url("https://example.com:8080", Some("token123".to_string()))
+                .is_some()
+        );
+        assert!(
+            ServerClient::from_url("http://example.com:8080", Some("token123".to_string()))
+                .is_none(),
+            "non-loopback http:// with bearer token must be rejected"
+        );
+        assert!(
+            ServerClient::from_url("http://example.com:8080", None).is_some(),
+            "non-loopback http:// without token remains valid if unauthenticated"
+        );
+    }
+
+    #[test]
+    fn test_server_client_debug_redacts_token() {
+        let client = ServerClient::from_url(
+            "https://data.example.com",
+            Some("super-secret-token-xyz".to_string()),
+        )
+        .expect("Valid HTTPS URL must succeed");
+        let dbg = format!("{client:?}");
+        assert!(!dbg.contains("super-secret-token-xyz"));
+        assert!(dbg.contains("<redacted>"));
     }
 }

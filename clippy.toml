@@ -1,2 +1,2 @@
-too-many-arguments-threshold = 16
+too-many-arguments-threshold = 10
 enum-variant-name-threshold = 5

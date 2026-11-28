@@ -18,7 +18,7 @@ use crate::chart::{
 };
 
 use data::chart::{PlotData, kline::KlineDataPoint};
-use exchange::{Kline, Trade};
+use exchange::{Kline, Trade, VolumeSplit};
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -80,7 +80,7 @@ pub struct VpinIndicator {
     /// Target volume per bucket (auto-calibrated)
     bucket_volume: f32,
     /// Raw kline data for recalculation
-    kline_data: BTreeMap<u64, (f32, f32)>, // timestamp -> (buy_vol, sell_vol)
+    kline_data: BTreeMap<u64, VolumeSplit>,
 }
 
 impl VpinIndicator {
@@ -108,7 +108,7 @@ impl VpinIndicator {
             .values()
             .rev()
             .take(self.config.calibration_lookback)
-            .map(|(buy, sell)| buy + sell)
+            .map(|v| v.total_f32())
             .collect();
 
         if recent_volumes.is_empty() {
@@ -145,7 +145,13 @@ impl VpinIndicator {
         let kline_entries: Vec<(u64, f32, f32)> = self
             .kline_data
             .iter()
-            .map(|(&t, &(b, s))| (t, b, s))
+            .map(|(&t, &vol)| {
+                let (b, s) = vol.buy_sell_f32().unwrap_or_else(|| {
+                    let half = (vol.total() * 0.5) as f32;
+                    (half, half)
+                });
+                (t, b, s)
+            })
             .collect();
 
         for (time, buy_vol, sell_vol) in kline_entries {
@@ -350,12 +356,12 @@ impl KlineIndicatorImpl for VpinIndicator {
         match source {
             PlotData::TimeBased(ts) => {
                 for (&time, dp) in &ts.datapoints {
-                    self.kline_data.insert(time, dp.kline.volume_f32());
+                    self.kline_data.insert(time, dp.kline.volume);
                 }
             }
             PlotData::TickBased(ta) => {
                 for (idx, dp) in ta.datapoints.iter().enumerate() {
-                    self.kline_data.insert(idx as u64, dp.kline.volume_f32());
+                    self.kline_data.insert(idx as u64, dp.kline.volume);
                 }
             }
         }
@@ -365,7 +371,7 @@ impl KlineIndicatorImpl for VpinIndicator {
 
     fn on_insert_klines(&mut self, klines: &[Kline]) {
         for kline in klines {
-            self.kline_data.insert(kline.time, kline.volume_f32());
+            self.kline_data.insert(kline.time, kline.volume);
         }
         self.recalculate();
     }

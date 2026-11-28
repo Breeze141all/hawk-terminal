@@ -425,14 +425,14 @@ pub fn period_bounds_utc(ts: i64, period: SessionPeriod) -> (i64, i64) {
                 let year = dt.year();
                 let month = dt.month();
                 let start_date = chrono::NaiveDate::from_ymd_opt(year, month, 1)
-                    .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+                    .unwrap_or(chrono::NaiveDate::MIN);
                 let (next_year, next_month) = if month == 12 {
                     (year + 1, 1)
                 } else {
                     (year, month + 1)
                 };
-                let next_date = chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1)
-                    .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(year, month, 28).unwrap());
+                let next_date =
+                    chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap_or(start_date);
                 let start = start_date
                     .and_hms_opt(0, 0, 0)
                     .map(|d| d.and_utc().timestamp_millis())
@@ -640,12 +640,10 @@ pub fn recalculate_metrics(
     bool,
     bool,
 ) {
-    if matrix.is_empty() {
+    let (Some(&min_tick), Some(&max_tick)) = (matrix.keys().next(), matrix.keys().next_back())
+    else {
         return (None, None, Vec::new(), false, false);
-    }
-
-    let min_tick = *matrix.keys().next().unwrap();
-    let max_tick = *matrix.keys().next_back().unwrap();
+    };
 
     // 1. Point of Control (POC) with range midpoint tie-breaker
     let mut max_count = 0;
@@ -932,7 +930,11 @@ pub fn merge_tpo_profiles(profiles: &[TpoProfile]) -> Option<TpoProfile> {
     let mut sorted = profiles.to_vec();
     sorted.sort_by_key(|p| p.session_start);
     let session_start = sorted[0].session_start;
-    let session_end = sorted.iter().map(|p| p.session_end).max().unwrap();
+    let session_end = sorted
+        .iter()
+        .map(|p| p.session_end)
+        .max()
+        .unwrap_or(session_start);
     let tick_size = sorted[0].tick_size;
     let session_date = format!("{}+", sorted[0].session_date);
 

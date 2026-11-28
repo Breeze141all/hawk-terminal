@@ -9,7 +9,7 @@ use crate::chart::{
 
 use data::chart::{PlotData, kline::KlineDataPoint};
 use data::util::format_with_commas;
-use exchange::{Kline, Trade};
+use exchange::{Kline, Trade, VolumeSplit};
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -63,21 +63,26 @@ impl CvdIndicator {
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
 
-    fn recalculate_from_pairs(&mut self, pairs: Vec<(u64, f32, f32)>) {
+    fn recalculate_from_pairs(&mut self, pairs: Vec<(u64, VolumeSplit)>) {
         self.data.clear();
         // Summed in f64: the running total grows without bound, and an f32 sum stops
         // registering small per-bar deltas once it is large.
         let mut cum_delta = 0.0f64;
-        for (time, buy, sell) in pairs {
-            let delta = Kline::buy_sell((buy, sell)).map_or(0.0, |(buy, sell)| buy - sell);
-            cum_delta += f64::from(delta);
+        for (time, vol) in pairs {
+            let (delta_f64, buy_vol, sell_vol) = match vol {
+                VolumeSplit::BuySell { buy, sell } => {
+                    (buy - sell, buy.max(0.0) as f32, sell.max(0.0) as f32)
+                }
+                VolumeSplit::Total(_) => (0.0, 0.0, 0.0),
+            };
+            cum_delta += delta_f64;
             self.data.insert(
                 time,
                 CvdPoint {
                     cvd: cum_delta as f32,
-                    delta,
-                    buy_vol: buy.max(0.0),
-                    sell_vol: sell.max(0.0),
+                    delta: delta_f64 as f32,
+                    buy_vol,
+                    sell_vol,
                 },
             );
         }
@@ -108,17 +113,17 @@ impl KlineIndicatorImpl for CvdIndicator {
     }
 
     fn rebuild_from_source(&mut self, source: &PlotData<KlineDataPoint>) {
-        let pairs: Vec<(u64, f32, f32)> = match source {
+        let pairs: Vec<(u64, VolumeSplit)> = match source {
             PlotData::TimeBased(timeseries) => timeseries
                 .datapoints
                 .iter()
-                .map(|(t, dp)| (*t, dp.kline.volume_f32().0, dp.kline.volume_f32().1))
+                .map(|(t, dp)| (*t, dp.kline.volume))
                 .collect(),
             PlotData::TickBased(tickseries) => tickseries
                 .datapoints
                 .iter()
                 .enumerate()
-                .map(|(idx, dp)| (idx as u64, dp.kline.volume_f32().0, dp.kline.volume_f32().1))
+                .map(|(idx, dp)| (idx as u64, dp.kline.volume))
                 .collect(),
         };
         self.recalculate_from_pairs(pairs);
@@ -157,10 +162,34 @@ mod tests {
     fn test_cvd_sequential_accumulation() {
         let mut cvd = CvdIndicator::new();
         let pairs = vec![
-            (1000u64, 100.0f32, 60.0f32), // delta = +40, cvd = +40
-            (2000u64, 50.0f32, 80.0f32),  // delta = -30, cvd = +10
-            (3000u64, 70.0f32, 70.0f32),  // delta = 0,   cvd = +10
-            (4000u64, 20.0f32, 50.0f32),  // delta = -30, cvd = -20
+            (
+                1000u64,
+                VolumeSplit::BuySell {
+                    buy: 100.0,
+                    sell: 60.0,
+                },
+            ), // delta = +40, cvd = +40
+            (
+                2000u64,
+                VolumeSplit::BuySell {
+                    buy: 50.0,
+                    sell: 80.0,
+                },
+            ), // delta = -30, cvd = +10
+            (
+                3000u64,
+                VolumeSplit::BuySell {
+                    buy: 70.0,
+                    sell: 70.0,
+                },
+            ), // delta = 0,   cvd = +10
+            (
+                4000u64,
+                VolumeSplit::BuySell {
+                    buy: 20.0,
+                    sell: 50.0,
+                },
+            ), // delta = -30, cvd = -20
         ];
         cvd.recalculate_from_pairs(pairs);
 

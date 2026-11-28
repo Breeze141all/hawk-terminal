@@ -8,6 +8,9 @@ use crate::adapter::MarketKind;
 /// Maximum number of queued WebSocket frames to drain in a single tick.
 pub const MAX_DRAIN_PER_TICK: usize = 256;
 
+/// Bounded capacity for per-connection WebSocket frame channels.
+pub const WS_FRAME_CHANNEL_CAPACITY: usize = 4096;
+
 pub const HYPERLIQUID_PING_PAYLOAD: &[u8] = br#"{"method":"ping"}"#;
 pub const HYPERLIQUID_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::ping_after_idle_text(
     HYPERLIQUID_PING_PAYLOAD,
@@ -254,11 +257,8 @@ impl WsHeartbeat {
     }
 }
 
-/// Drains up to `max_items` queued messages from an unbounded receiver without blocking.
-pub fn drain_unbounded_batch<T>(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
-    max_items: usize,
-) -> Vec<T> {
+/// Drains up to `max_items` queued messages from a bounded receiver without blocking.
+pub fn drain_batch<T>(rx: &mut tokio::sync::mpsc::Receiver<T>, max_items: usize) -> Vec<T> {
     let mut batch = Vec::with_capacity(max_items.min(64));
     while batch.len() < max_items {
         match rx.try_recv() {
@@ -274,7 +274,7 @@ pub async fn run_ws_connection<R, W>(
     mut reader: FragmentCollectorRead<R>,
     mut writer: WebSocketWrite<W>,
     policy: HeartbeatPolicy,
-    frame_tx: tokio::sync::mpsc::UnboundedSender<Result<Vec<u8>, String>>,
+    frame_tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -318,11 +318,11 @@ pub async fn run_ws_connection<R, W>(
         let message = match outcome {
             Ok(Ok(msg)) => msg,
             Ok(Err(err)) => {
-                let _ = frame_tx.send(Err(format!("Error reading frame: {err}")));
+                let _ = frame_tx.try_send(Err(format!("Error reading frame: {err}")));
                 break;
             }
             Err(reason) => {
-                let _ = frame_tx.send(Err(reason.to_string()));
+                let _ = frame_tx.try_send(Err(reason.to_string()));
                 break;
             }
         };
@@ -330,7 +330,17 @@ pub async fn run_ws_connection<R, W>(
         heartbeat.mark_activity(Instant::now());
 
         let keep_running = match message.opcode {
-            OpCode::Text => frame_tx.send(Ok(message.payload.to_vec())).is_ok(),
+            OpCode::Text => match frame_tx.try_send(Ok(message.payload.to_vec())) {
+                Ok(()) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    log::warn!(
+                        "WebSocket frame channel full (capacity {}); disconnecting for clean resync",
+                        WS_FRAME_CHANNEL_CAPACITY
+                    );
+                    false
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+            },
             OpCode::Ping => {
                 let _ = writer
                     .write_frame(Frame::pong(fastwebsockets::Payload::Owned(
@@ -345,7 +355,7 @@ pub async fn run_ws_connection<R, W>(
                         message.payload.to_vec(),
                     )))
                     .await;
-                let _ = frame_tx.send(Err("Connection closed by peer".to_string()));
+                let _ = frame_tx.try_send(Err("Connection closed by peer".to_string()));
                 false
             }
             _ => true,
@@ -399,22 +409,71 @@ mod tests {
     }
 
     #[test]
-    fn test_drain_unbounded_batch_caps_at_max() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    fn test_drain_batch_caps_at_max() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(512);
         for i in 0..500 {
-            tx.send(i).unwrap();
+            tx.try_send(i).unwrap();
         }
 
-        let batch1 = drain_unbounded_batch(&mut rx, MAX_DRAIN_PER_TICK);
+        let batch1 = drain_batch(&mut rx, MAX_DRAIN_PER_TICK);
         assert_eq!(batch1.len(), MAX_DRAIN_PER_TICK);
         assert_eq!(batch1[0], 0);
         assert_eq!(batch1[MAX_DRAIN_PER_TICK - 1], 255);
 
-        let batch2 = drain_unbounded_batch(&mut rx, MAX_DRAIN_PER_TICK);
+        let batch2 = drain_batch(&mut rx, MAX_DRAIN_PER_TICK);
         assert_eq!(batch2.len(), 500 - MAX_DRAIN_PER_TICK);
         assert_eq!(batch2[0], 256);
 
-        let batch3 = drain_unbounded_batch(&mut rx, MAX_DRAIN_PER_TICK);
+        let batch3 = drain_batch(&mut rx, MAX_DRAIN_PER_TICK);
         assert!(batch3.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_ws_bounded_channel_disconnects_on_overflow() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let mut ws_client = fastwebsockets::WebSocket::after_handshake(
+            tokio::io::join(client_read, client_write),
+            fastwebsockets::Role::Client,
+        );
+        ws_client.set_auto_pong(false);
+        let (ws_rx, ws_tx) = ws_client.split(tokio::io::split);
+        let reader = FragmentCollectorRead::new(ws_rx);
+
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let mut ws_server = fastwebsockets::WebSocket::after_handshake(
+            tokio::io::join(server_read, server_write),
+            fastwebsockets::Role::Server,
+        );
+
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(4);
+
+        let io_task = tokio::spawn(run_ws_connection(
+            reader,
+            ws_tx,
+            HYPERLIQUID_HEARTBEAT,
+            frame_tx,
+        ));
+
+        // Send 6 frames without draining frame_rx: capacity is 4, so the 5th triggers clean exit
+        for i in 0..6 {
+            let payload = format!(r#"{{"seq":{i}}}"#);
+            let _ = ws_server
+                .write_frame(Frame::text(fastwebsockets::Payload::Owned(
+                    payload.into_bytes(),
+                )))
+                .await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), io_task)
+            .await
+            .expect("run_ws_connection must exit promptly when bounded channel fills")
+            .expect("io_task panicked");
+
+        let mut received = 0usize;
+        while frame_rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, 4, "channel must cap queued frames at capacity");
     }
 }

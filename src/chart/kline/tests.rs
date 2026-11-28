@@ -1,4 +1,5 @@
 use super::*;
+use data::chart::alert::AlertStatus;
 
 #[test]
 fn test_indicator_is_panel_classification() {
@@ -408,7 +409,10 @@ fn test_insert_hist_klines_no_trade_volume_multiplication() {
         high: Price::from_f32(105.0),
         low: Price::from_f32(95.0),
         close: Price::from_f32(102.0),
-        volume: (10.0, 10.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 10.0,
+            sell: 10.0,
+        },
     };
     let trade = Trade {
         time: 300_100,
@@ -440,7 +444,10 @@ fn test_insert_hist_klines_no_trade_volume_multiplication() {
         high: Price::from_f32(106.0),
         low: Price::from_f32(101.0),
         close: Price::from_f32(104.0),
-        volume: (5.0, 5.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 5.0,
+            sell: 5.0,
+        },
     };
     chart.insert_hist_klines(uuid::Uuid::new_v4(), &[kline2]);
     assert_eq!(get_vol(&chart), 5.0);
@@ -481,7 +488,10 @@ fn test_set_basis_preserves_trades() {
         high: Price::from_f32(105.0),
         low: Price::from_f32(95.0),
         close: Price::from_f32(102.0),
-        volume: (10.0, 10.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 10.0,
+            sell: 10.0,
+        },
     };
     let trade = Trade {
         time: 300_100,
@@ -517,7 +527,10 @@ fn test_set_basis_preserves_trades() {
         high: Price::from_f32(106.0),
         low: Price::from_f32(95.0),
         close: Price::from_f32(103.0),
-        volume: (20.0, 20.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 20.0,
+            sell: 20.0,
+        },
     };
     chart.insert_hist_klines(uuid::Uuid::new_v4(), &[kline_15m]);
     assert_eq!(get_vol_at(&chart, 0), 7.5);
@@ -1122,7 +1135,10 @@ fn test_kline_chart_replay_jump_and_random() {
             high: Price::from_f32(105.0),
             low: Price::from_f32(95.0),
             close: Price::from_f32(102.0),
-            volume: (5.0, 5.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 5.0,
+                sell: 5.0,
+            },
         })
         .collect();
     let mut chart = KlineChart::new(
@@ -1170,7 +1186,10 @@ fn test_kline_chart_replay_auto_scroll() {
             high: Price::from_f32(105.0),
             low: Price::from_f32(95.0),
             close: Price::from_f32(102.0),
-            volume: (5.0, 5.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 5.0,
+                sell: 5.0,
+            },
         })
         .collect();
     let mut chart = KlineChart::new(
@@ -1277,7 +1296,10 @@ fn test_kline_chart_replay_pan_detaches_and_reattaches_auto_scroll() {
                 high: Price::from_f32(105.0),
                 low: Price::from_f32(95.0),
                 close: Price::from_f32(102.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             })
             .collect::<Vec<_>>(),
         vec![],
@@ -1385,7 +1407,10 @@ fn test_footprint_simulation_fallback_in_calc_qty_scales() {
             high: Price::from_f32(110.0),
             low: Price::from_f32(90.0),
             close: Price::from_f32(105.0),
-            volume: (50.0, 50.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 50.0,
+                sell: 50.0,
+            },
         })
         .collect();
     let mut chart = KlineChart::new(
@@ -1524,7 +1549,10 @@ fn test_alert_close_button_click() {
         high: Price::from_f32(50050.0),
         low: Price::from_f32(49950.0),
         close: Price::from_f32(50000.0),
-        volume: (5.0, 5.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 5.0,
+            sell: 5.0,
+        },
     }];
     let mut chart = KlineChart::new(
         ViewConfig::default(),
@@ -1984,7 +2012,10 @@ fn test_smart_magnet_snap_to_ohlc() {
         high: Price::from_f32(110.0),
         low: Price::from_f32(90.0),
         close: Price::from_f32(105.0),
-        volume: (10.0, 10.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 10.0,
+            sell: 10.0,
+        },
     }];
     let chart = KlineChart::new(
         ViewConfig::default(),
@@ -2053,7 +2084,10 @@ fn test_smart_magnet_ctrl_inversion_and_settings() {
         high: Price::from_f32(110.0),
         low: Price::from_f32(90.0),
         close: Price::from_f32(105.0),
-        volume: (10.0, 10.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 10.0,
+            sell: 10.0,
+        },
     }];
     let mut chart = KlineChart::new(
         ViewConfig::default(),
@@ -2209,7 +2243,10 @@ fn test_insert_hist_klines_rebuilds_rolling_vwap() {
             high: Price::from_f32(200.0),
             low: Price::from_f32(200.0),
             close: Price::from_f32(200.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         },
         Kline {
             time: 21 * DAY_MS,
@@ -2217,7 +2254,10 @@ fn test_insert_hist_klines_rebuilds_rolling_vwap() {
             high: Price::from_f32(210.0),
             low: Price::from_f32(210.0),
             close: Price::from_f32(210.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         },
     ];
 
@@ -2241,7 +2281,10 @@ fn test_insert_hist_klines_rebuilds_rolling_vwap() {
             high: Price::from_f32(100.0),
             low: Price::from_f32(100.0),
             close: Price::from_f32(100.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         },
         Kline {
             time: 2 * DAY_MS,
@@ -2249,7 +2292,10 @@ fn test_insert_hist_klines_rebuilds_rolling_vwap() {
             high: Price::from_f32(110.0),
             low: Price::from_f32(110.0),
             close: Price::from_f32(110.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         },
     ];
 
@@ -2773,7 +2819,10 @@ fn test_tpo_profile_replay_session_cutoff() {
             high: Price::from_f32(110.0),
             low: Price::from_f32(90.0),
             close: Price::from_f32(105.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         });
     }
 
@@ -2869,7 +2918,10 @@ fn test_evaluate_position_outcome_and_dragging() {
                 high: Price::from_f32(h),
                 low: Price::from_f32(l),
                 close: Price::from_f32(c),
-                volume: (50.0, 50.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 50.0,
+                    sell: 50.0,
+                },
             };
             ts.datapoints.insert(
                 t,
@@ -3418,7 +3470,10 @@ fn test_footprint_active_candle_backfill_suggestion_and_loop_prevention() {
         high: Price::from_f32(105.0),
         low: Price::from_f32(99.0),
         close: Price::from_f32(102.0),
-        volume: (10.0, 10.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 10.0,
+            sell: 10.0,
+        },
     };
 
     // 1. Chart on Binance (Linear Perps)
@@ -3554,7 +3609,10 @@ fn test_kline_chart_initial_trades_do_not_suppress_active_candle_fetch_and_commi
             high: Price::from_f32(100.0),
             low: Price::from_f32(94.0),
             close: Price::from_f32(99.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         },
         Kline {
             time: current_candle_start,
@@ -3562,7 +3620,10 @@ fn test_kline_chart_initial_trades_do_not_suppress_active_candle_fetch_and_commi
             high: Price::from_f32(105.0),
             low: Price::from_f32(99.0),
             close: Price::from_f32(102.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         },
     ];
 
@@ -3694,7 +3755,10 @@ fn test_active_panel_indicators_count_builtin_and_scripted() {
         high: Price::from_f32(105.0),
         low: Price::from_f32(95.0),
         close: Price::from_f32(102.0),
-        volume: (10.0, 10.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 10.0,
+            sell: 10.0,
+        },
     }];
     let ticker = exchange::Ticker::new("BTCUSDT", exchange::adapter::Exchange::BinanceSpot);
     let info = exchange::TickerInfo::new(ticker, 0.1, 0.001, None);
@@ -3749,7 +3813,10 @@ fn test_kline_chart_coexistence_footprint_and_replay_recalc() {
             high: Price::from_f32(105.0),
             low: Price::from_f32(95.0),
             close: Price::from_f32(102.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         },
         Kline {
             time: start_time + interval_ms,
@@ -3757,7 +3824,10 @@ fn test_kline_chart_coexistence_footprint_and_replay_recalc() {
             high: Price::from_f32(108.0),
             low: Price::from_f32(101.0),
             close: Price::from_f32(106.0),
-            volume: (15.0, 15.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 15.0,
+                sell: 15.0,
+            },
         },
     ];
     let trade = Trade {
@@ -3834,7 +3904,10 @@ fn test_ter11_vwap_range_scan_datapoints() {
             high: Price::from_f32(110.0),
             low: Price::from_f32(90.0),
             close: Price::from_f32(105.0),
-            volume: (50.0, 50.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 50.0,
+                sell: 50.0,
+            },
         };
         datapoints.insert(
             t,
@@ -3855,7 +3928,7 @@ fn test_ter11_vwap_range_scan_datapoints() {
             let tp = (dp.kline.high.to_f32() + dp.kline.low.to_f32() + dp.kline.close.to_f32())
                 as f64
                 / 3.0;
-            let vol = (dp.kline.volume_f32().0 + dp.kline.volume_f32().1) as f64;
+            let vol = dp.kline.volume.total();
             (*t as i64, tp, vol)
         })
         .collect();
@@ -3874,7 +3947,10 @@ fn test_ter11_vwap_range_scan_datapoints() {
             high: Price::from_f32(110.0),
             low: Price::from_f32(90.0),
             close: Price::from_f32(105.0),
-            volume: (50.0, 50.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 50.0,
+                sell: 50.0,
+            },
         };
         tick_datapoints.push(KlineDataPoint {
             kline,
@@ -3894,7 +3970,7 @@ fn test_ter11_vwap_range_scan_datapoints() {
             let tp = (dp.kline.high.to_f32() + dp.kline.low.to_f32() + dp.kline.close.to_f32())
                 as f64
                 / 3.0;
-            let vol = (dp.kline.volume_f32().0 + dp.kline.volume_f32().1) as f64;
+            let vol = dp.kline.volume.total();
             (dp.kline.time as i64, tp, vol)
         })
         .collect();

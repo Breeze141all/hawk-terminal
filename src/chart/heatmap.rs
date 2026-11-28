@@ -815,13 +815,15 @@ impl canvas::Program<Message> for HeatmapChart {
                             (region.y + region.height) - area_height,
                             buy_volume,
                             sell_volume,
-                            max_aggr_volume,
-                            area_height,
-                            bar_width,
-                            palette.success.base.color,
-                            palette.danger.base.color,
-                            1.0,
-                            false,
+                            super::VolumeBarStyle {
+                                max_qty: max_aggr_volume,
+                                bar_length: area_height,
+                                thickness: bar_width,
+                                buy_color: palette.success.base.color,
+                                sell_color: palette.danger.base.color,
+                                alpha: 1.0,
+                                horizontal: false,
+                            },
                         );
                     }
                 });
@@ -1213,13 +1215,15 @@ fn draw_volume_profile(
                     y_position,
                     *buy_v,
                     *sell_v,
-                    max_aggr_volume,
-                    area_width,
-                    bar_height,
-                    palette.success.weak.color,
-                    palette.danger.weak.color,
-                    1.0,
-                    true,
+                    super::VolumeBarStyle {
+                        max_qty: max_aggr_volume,
+                        bar_length: area_width,
+                        thickness: bar_height,
+                        buy_color: palette.success.weak.color,
+                        sell_color: palette.danger.weak.color,
+                        alpha: 1.0,
+                        horizontal: true,
+                    },
                 );
             }
         });

@@ -18,24 +18,37 @@ pub struct CircleInstance {
     pub color: [f32; 4],
 }
 
+pub struct CircleTradeCtx<'a> {
+    pub bucket: i64,
+    pub ref_bucket: i64,
+    pub base_price: Price,
+    pub step: PriceStep,
+    pub y_anchor: Option<Price>,
+    pub window: &'a ViewWindow,
+    pub palette: &'a HeatmapPalette,
+    pub max_trade_qty: f32,
+    pub trade_size_scale: Option<i32>,
+    pub fallback_radius_px: f32,
+}
+
 impl CircleInstance {
     pub const R_MIN_PX: f32 = 1.5;
     const R_MAX_PX: f32 = 25.0;
     const ALPHA: f32 = 0.8;
 
-    pub fn from_trade(
-        trade: &GroupedTrade,
-        bucket: i64,
-        ref_bucket: i64,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
-        w: &ViewWindow,
-        palette: &HeatmapPalette,
-        max_trade_qty: f32,
-        trade_size_scale: Option<i32>,
-        fallback_radius_px: f32,
-    ) -> Self {
+    pub fn from_trade(trade: &GroupedTrade, ctx: &CircleTradeCtx<'_>) -> Self {
+        let CircleTradeCtx {
+            bucket,
+            ref_bucket,
+            base_price,
+            step,
+            y_anchor,
+            window: w,
+            palette,
+            max_trade_qty,
+            trade_size_scale,
+            fallback_radius_px,
+        } = *ctx;
         let x_bin_rel = (bucket - ref_bucket).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let x_frac = 0.0;
 

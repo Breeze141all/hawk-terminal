@@ -15,7 +15,7 @@ use iced::advanced::renderer::{Quad, Renderer as _};
 use iced::widget::{Container, Space, column, container, row};
 use iced::{Color, Element, Point, Rectangle, Renderer, Theme, advanced, border, mouse, touch};
 
-use super::decorate::decorate;
+use super::decorate::{UpdatePass, decorate};
 use palette::{Hsva, RgbHue};
 
 const HANDLE_RADIUS: f32 = 10.0;
@@ -303,31 +303,25 @@ fn picker_hsva<'a, Message: 'a>(
             move |state: &mut Option<Rectangle>,
                   _inner: &mut Element<'a, Message>,
                   _tree: &mut advanced::widget::Tree,
-                  event: &iced::Event,
-                  layout: advanced::Layout<'_>,
-                  cursor: advanced::mouse::Cursor,
-                  _renderer: &Renderer,
-                  _clipboard: &mut dyn advanced::Clipboard,
-                  shell: &mut advanced::Shell<'_, Message>,
-                  _viewport: &iced::Rectangle| {
-                let bounds = layout.bounds();
+                  pass: UpdatePass<'_, '_, Message, Renderer>| {
+                let bounds = pass.layout.bounds();
                 let handle = picker.handle_from_color(hsva, bounds, handle_radius);
 
-                match event {
+                match pass.event {
                     iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                     | iced::Event::Touch(touch::Event::FingerPressed { .. })
                         if state.is_none() =>
                     {
-                        if cursor.is_over(handle) {
+                        if pass.cursor.is_over(handle) {
                             *state = Some(handle);
-                        } else if let Some(position) = cursor.position()
+                        } else if let Some(position) = pass.cursor.position()
                             && bounds.contains(position)
                         {
                             let new_handle =
                                 picker.handle_from_cursor(position, bounds, handle_radius);
                             let new_hsva = picker.color_at_handle(hsva, new_handle, bounds);
 
-                            shell.publish((on_hsva)(new_hsva));
+                            pass.shell.publish((on_hsva)(new_hsva));
 
                             *state = Some(new_handle);
                         }
@@ -339,7 +333,7 @@ fn picker_hsva<'a, Message: 'a>(
                         if let Some(last_handle) = state.take() {
                             let new_hsva = picker.color_at_handle(hsva, last_handle, bounds);
 
-                            shell.publish((on_hsva)(new_hsva));
+                            pass.shell.publish((on_hsva)(new_hsva));
                         }
                     }
                     iced::Event::Mouse(mouse::Event::CursorMoved { .. })
@@ -347,7 +341,7 @@ fn picker_hsva<'a, Message: 'a>(
                         if state.is_some() =>
                     {
                         if let Some(last_handle) = state.as_mut()
-                            && let Some(position) = cursor.position()
+                            && let Some(position) = pass.cursor.position()
                         {
                             match picker {
                                 Picker::Slider(_) => {
@@ -367,7 +361,7 @@ fn picker_hsva<'a, Message: 'a>(
 
                             let new_hsva = picker.color_at_handle(hsva, *last_handle, bounds);
 
-                            shell.publish((on_hsva)(new_hsva));
+                            pass.shell.publish((on_hsva)(new_hsva));
                         }
                     }
                     _ => {}

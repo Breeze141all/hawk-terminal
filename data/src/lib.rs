@@ -99,14 +99,25 @@ pub fn save_layout_to_downloads(json: &str, layout_name: &str) -> std::io::Resul
 }
 
 pub fn save_export_file(json: &str, file_name: &str) -> std::io::Result<PathBuf> {
-    let path = exports_path(Some(file_name));
-    if let Some(parent) = path.parent()
-        && !parent.exists()
-    {
-        std::fs::create_dir_all(parent)?;
+    if file_name.is_empty() || file_name.contains('/') || file_name.contains('\\') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid export file name",
+        ));
     }
-    let mut file = File::create(&path)?;
-    file.write_all(json.as_bytes())?;
+    let mut components = Path::new(file_name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Export file name must be a single path component",
+            ));
+        }
+    }
+
+    let path = exports_path(Some(file_name));
+    write_file_atomic(&path, json.as_bytes())?;
     Ok(path)
 }
 
@@ -222,8 +233,10 @@ pub fn write_json_to_file(json: &str, file_name: &str) -> std::io::Result<()> {
     write_file_atomic(&data_path(Some(file_name)), json.as_bytes())
 }
 
-/// Writes via a temp file in the same directory and renames it into place. The temp file is
-/// fsynced first so a crash or power loss cannot leave an empty or truncated target behind.
+/// Writes via a unique temp file in the same directory and persists it atomically.
+/// The temp file is fsynced first so a crash or power loss cannot leave an empty or truncated
+/// target behind, and `tempfile::NamedTempFile::persist` performs atomic replacement without
+/// deleting the existing target first.
 fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid state file path")
@@ -233,23 +246,37 @@ fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(contents)?;
-        file.flush()?;
-        file.sync_all()?;
-    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("state");
+    let prefix = format!(".{stem}.tmp.{}.", std::process::id());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(parent)?;
+    tmp.write_all(contents)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
 
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp_path, path).map_err(|_| e)?;
-        } else {
-            return Err(e);
+    static PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _persist_guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut attempt = 0u32;
+    loop {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                // On Windows, external readers or AV scanners can briefly hold a handle
+                // causing sharing/access-denied errors (32/5). Retry briefly with the same temp file.
+                let is_retryable = err.error.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.error.raw_os_error(), Some(5) | Some(32));
+                if is_retryable && attempt < 16 {
+                    attempt += 1;
+                    tmp = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(err.error);
+            }
         }
     }
-    Ok(())
 }
 
 pub fn read_from_file(file_name: &str) -> Result<State, Box<dyn std::error::Error>> {
@@ -737,5 +764,50 @@ mod tests {
         let leftovers = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(leftovers, 1, "temp file must not remain after rename");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn test_write_file_atomic_concurrent_16_threads() {
+        let dir = scratch_dir();
+        let path = std::sync::Arc::new(dir.join("concurrent.json"));
+
+        std::thread::scope(|s| {
+            for tid in 0..16 {
+                let p = path.clone();
+                s.spawn(move || {
+                    for iter in 0..10 {
+                        let payload = format!(r#"{{"thread":{tid},"iter":{iter},"pad":"abcdef"}}"#);
+                        write_file_atomic(&p, payload.as_bytes()).expect("atomic write must pass");
+                        let read_back = std::fs::read_to_string(&*p).expect("read back must pass");
+                        let parsed: serde_json::Value = serde_json::from_str(&read_back)
+                            .expect("target must always be valid JSON");
+                        assert!(parsed.get("thread").is_some());
+                    }
+                });
+            }
+        });
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "zero leftover .tmp.* files may remain");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn test_save_export_file_rejects_traversal() {
+        for bad in [
+            "../../escaped.json",
+            "sub/file.json",
+            "sub\\file.json",
+            "..\\escaped.json",
+            "..",
+            ".",
+            "",
+        ] {
+            let err = save_export_file("{}", bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "bad={bad:?}");
+        }
     }
 }

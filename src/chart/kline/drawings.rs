@@ -692,19 +692,32 @@ pub(super) fn position_active_fill(
     Color::from_rgba(r, g, b, (a * 1.8).clamp(0.25, 0.65))
 }
 
-pub(super) fn draw_chart_drawings(
-    frame: &mut canvas::Frame,
-    drawings: &[Drawing],
-    in_progress: &Option<Drawing>,
-    drag_drawing: Option<&Drawing>,
-    chart: &ViewState,
-    region: &Rectangle,
-    selected_id: Option<uuid::Uuid>,
-    magnet_indicator: Option<Point>,
-    data_source: &PlotData<KlineDataPoint>,
-    cutoff_time: Option<u64>,
-    palette: &Extended,
-) {
+pub(super) struct DrawingsRenderCtx<'a> {
+    pub drawings: &'a [Drawing],
+    pub in_progress: &'a Option<Drawing>,
+    pub drag_drawing: Option<&'a Drawing>,
+    pub chart: &'a ViewState,
+    pub region: &'a Rectangle,
+    pub selected_id: Option<uuid::Uuid>,
+    pub magnet_indicator: Option<Point>,
+    pub data_source: &'a PlotData<KlineDataPoint>,
+    pub cutoff_time: Option<u64>,
+    pub palette: &'a Extended,
+}
+
+pub(super) fn draw_chart_drawings(frame: &mut canvas::Frame, ctx: DrawingsRenderCtx<'_>) {
+    let DrawingsRenderCtx {
+        drawings,
+        in_progress,
+        drag_drawing,
+        chart,
+        region,
+        selected_id,
+        magnet_indicator,
+        data_source,
+        cutoff_time,
+        palette,
+    } = ctx;
     let handle_radius = 4.0 / chart.scaling;
     // Stroke width in iced canvas is always in physical screen pixels, do not divide by scaling
     let handle_stroke_w = 1.5;

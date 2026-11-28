@@ -54,7 +54,16 @@ pub enum Message {
     AttachImageToTrade(Uuid),
     ImageFilePickedForTrade(Uuid, Option<PathBuf>),
     PasteScreenshotToTrade(Uuid),
-    DeleteTradeImage { entry_id: Uuid, image_name: String },
+    ClipboardImageSaved {
+        from_hotkey: bool,
+        result: Result<String, String>,
+    },
+    FormImageImported(Result<String, String>),
+    TradeImageSaved(Uuid, Result<String, String>),
+    DeleteTradeImage {
+        entry_id: Uuid,
+        image_name: String,
+    },
 
     // Exchange API trade history import
     ToggleImportModal,
@@ -418,7 +427,30 @@ impl Journal {
             Message::SelectTicker(ticker) => {
                 return (Task::none(), Some(Action::TickerSelected(ticker)));
             }
-            Message::PasteScreenshot => match crate::journal_media::save_clipboard_image() {
+            Message::PasteScreenshot => {
+                let task = Task::perform(
+                    crate::journal_media::save_clipboard_image_async(),
+                    |result| Message::ClipboardImageSaved {
+                        from_hotkey: false,
+                        result,
+                    },
+                );
+                return (task, None);
+            }
+            Message::PasteScreenshotFromHotkey => {
+                let task = Task::perform(
+                    crate::journal_media::save_clipboard_image_async(),
+                    |result| Message::ClipboardImageSaved {
+                        from_hotkey: true,
+                        result,
+                    },
+                );
+                return (task, None);
+            }
+            Message::ClipboardImageSaved {
+                from_hotkey,
+                result,
+            } => match result {
                 Ok(file_name) => {
                     if self.show_add_form {
                         self.input_images.push(file_name);
@@ -432,23 +464,11 @@ impl Journal {
                     self.error_message = None;
                 }
                 Err(err) => {
-                    self.error_message = Some(err);
+                    if !from_hotkey {
+                        self.error_message = Some(err);
+                    }
                 }
             },
-            Message::PasteScreenshotFromHotkey => {
-                if let Ok(file_name) = crate::journal_media::save_clipboard_image() {
-                    if self.show_add_form {
-                        self.input_images.push(file_name);
-                    } else if let Some(first) = self.entries.first_mut() {
-                        first.images.push(file_name);
-                        let _ = data::save_journal(&self.entries);
-                    } else {
-                        self.show_add_form = true;
-                        self.input_images.push(file_name);
-                    }
-                    self.error_message = None;
-                }
-            }
             Message::PickImageFile => {
                 let task = Task::perform(
                     crate::journal_media::pick_image_file_async(),
@@ -457,16 +477,21 @@ impl Journal {
                 return (task, None);
             }
             Message::ImageFilePickedForForm(Some(path)) => {
-                match crate::journal_media::import_local_image_file(&path) {
-                    Ok(file_name) => {
-                        self.input_images.push(file_name);
-                        self.error_message = None;
-                    }
-                    Err(err) => {
-                        self.error_message = Some(err);
-                    }
-                }
+                let task = Task::perform(
+                    crate::journal_media::import_local_image_file_async(path),
+                    Message::FormImageImported,
+                );
+                return (task, None);
             }
+            Message::FormImageImported(result) => match result {
+                Ok(file_name) => {
+                    self.input_images.push(file_name);
+                    self.error_message = None;
+                }
+                Err(err) => {
+                    self.error_message = Some(err);
+                }
+            },
             Message::ImageFilePickedForForm(None) => {}
             Message::RemoveFormImage(idx) => {
                 if idx < self.input_images.len() {
@@ -488,34 +513,32 @@ impl Journal {
                 return (task, None);
             }
             Message::ImageFilePickedForTrade(id, Some(path)) => {
-                match crate::journal_media::import_local_image_file(&path) {
-                    Ok(file_name) => {
-                        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-                            entry.images.push(file_name);
-                            let _ = data::save_journal(&self.entries);
-                        }
-                        self.error_message = None;
-                    }
-                    Err(err) => {
-                        self.error_message = Some(err);
-                    }
-                }
+                let task = Task::perform(
+                    crate::journal_media::import_local_image_file_async(path),
+                    move |result| Message::TradeImageSaved(id, result),
+                );
+                return (task, None);
             }
             Message::ImageFilePickedForTrade(_id, None) => {}
             Message::PasteScreenshotToTrade(id) => {
-                match crate::journal_media::save_clipboard_image() {
-                    Ok(file_name) => {
-                        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-                            entry.images.push(file_name);
-                            let _ = data::save_journal(&self.entries);
-                        }
-                        self.error_message = None;
-                    }
-                    Err(err) => {
-                        self.error_message = Some(err);
-                    }
-                }
+                let task = Task::perform(
+                    crate::journal_media::save_clipboard_image_async(),
+                    move |result| Message::TradeImageSaved(id, result),
+                );
+                return (task, None);
             }
+            Message::TradeImageSaved(id, result) => match result {
+                Ok(file_name) => {
+                    if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+                        entry.images.push(file_name);
+                        let _ = data::save_journal(&self.entries);
+                    }
+                    self.error_message = None;
+                }
+                Err(err) => {
+                    self.error_message = Some(err);
+                }
+            },
             Message::DeleteTradeImage {
                 entry_id,
                 image_name,
@@ -2850,7 +2873,7 @@ mod tests {
         assert!(!journal.show_add_form);
 
         let drawing_id = Uuid::new_v4();
-        let autofill = PositionAutofill::with_outcome(
+        let autofill = PositionAutofill::new(
             "BTCUSDT".to_string(),
             "Binance".to_string(),
             TradeSide::Long,
@@ -2858,11 +2881,8 @@ mod tests {
             64000.0,
             68000.0,
             1700000000000,
-            None,
-            None,
-            false,
-            Some(drawing_id),
-        );
+        )
+        .with_outcome(None, None, false, Some(drawing_id));
 
         journal.autofill_trade(autofill);
 
@@ -2904,7 +2924,7 @@ mod tests {
         journal.last_used_size = Some(2.5);
 
         let drawing_id = Uuid::new_v4();
-        let autofill = PositionAutofill::with_outcome(
+        let autofill = PositionAutofill::new(
             "ETHUSDT".to_string(),
             "Binance".to_string(),
             TradeSide::Short,
@@ -2912,11 +2932,8 @@ mod tests {
             3100.0,
             2700.0,
             1700000000000,
-            Some(1700010000000),
-            Some(2700.0),
-            true,
-            Some(drawing_id),
-        );
+        )
+        .with_outcome(Some(1700010000000), Some(2700.0), true, Some(drawing_id));
 
         journal.autofill_trade(autofill);
 

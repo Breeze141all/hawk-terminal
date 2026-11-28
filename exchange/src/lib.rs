@@ -496,7 +496,7 @@ impl Ticker {
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(Self::MAX_LEN as usize);
-        std::str::from_utf8(&self.bytes[..end]).unwrap()
+        std::str::from_utf8(&self.bytes[..end]).unwrap_or("")
     }
 
     #[inline]
@@ -507,7 +507,7 @@ impl Ticker {
                 .iter()
                 .position(|&b| b == 0)
                 .unwrap_or(Self::MAX_LEN as usize);
-            std::str::from_utf8(&self.display_bytes[..end]).unwrap()
+            std::str::from_utf8(&self.display_bytes[..end]).unwrap_or("")
         } else {
             self.as_str()
         }
@@ -758,6 +758,100 @@ impl Trade {
     }
 }
 
+/// Volume representation for a candle: either total volume only (for exchanges whose
+/// klines omit taker buy/sell split) or separate `buy` and `sell` volumes in `f64`
+/// precision so large candles never drop small trades.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum VolumeSplit {
+    Total(f64),
+    BuySell { buy: f64, sell: f64 },
+}
+
+impl Default for VolumeSplit {
+    fn default() -> Self {
+        Self::BuySell {
+            buy: 0.0,
+            sell: 0.0,
+        }
+    }
+}
+
+impl VolumeSplit {
+    #[inline]
+    pub fn total(self) -> f64 {
+        match self {
+            Self::Total(v) => v,
+            Self::BuySell { buy, sell } => buy + sell,
+        }
+    }
+
+    #[inline]
+    pub fn total_f32(self) -> f32 {
+        self.total() as f32
+    }
+
+    #[inline]
+    pub fn buy_sell(self) -> Option<(f64, f64)> {
+        match self {
+            Self::Total(_) => None,
+            Self::BuySell { buy, sell } => Some((buy, sell)),
+        }
+    }
+
+    #[inline]
+    pub fn buy_sell_f32(self) -> Option<(f32, f32)> {
+        self.buy_sell().map(|(b, s)| (b as f32, s as f32))
+    }
+
+    #[inline]
+    pub fn is_zero(self) -> bool {
+        self.total() == 0.0
+    }
+
+    #[inline]
+    pub fn add_trade(&mut self, qty: f64, is_sell: bool) {
+        match self {
+            Self::BuySell { buy, sell } => {
+                if is_sell {
+                    *sell += qty;
+                } else {
+                    *buy += qty;
+                }
+            }
+            Self::Total(total) => {
+                if *total == 0.0 {
+                    *self = if is_sell {
+                        Self::BuySell {
+                            buy: 0.0,
+                            sell: qty,
+                        }
+                    } else {
+                        Self::BuySell {
+                            buy: qty,
+                            sell: 0.0,
+                        }
+                    };
+                } else {
+                    *total += qty;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn add_buy_sell(&mut self, buy_qty: f64, sell_qty: f64) {
+        match self {
+            Self::BuySell { buy, sell } => {
+                *buy += buy_qty;
+                *sell += sell_qty;
+            }
+            Self::Total(total) => {
+                *total += buy_qty + sell_qty;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Kline {
     pub time: u64,
@@ -765,43 +859,18 @@ pub struct Kline {
     pub high: Price,
     pub low: Price,
     pub close: Price,
-    /// `(buy, sell)` base volume. `f64` because candles built from trades add one trade at a
-    /// time, and an `f32` sum drops small trades once a candle holds tens of thousands of
-    /// units. Code that draws reads [`Kline::volume_f32`].
-    pub volume: (f64, f64),
+    /// Candle volume stored as `VolumeSplit` in `f64` precision.
+    pub volume: VolumeSplit,
 }
 
 impl Kline {
-    /// Stored in `volume.0` when the exchange's klines carry only a total volume (Bybit,
-    /// Hyperliquid, MEXC); `volume.1` then holds that total. Read volumes through
-    /// [`Kline::buy_sell`] / [`Kline::total_volume`] rather than comparing with this value.
-    pub const NO_BUY_SELL_SPLIT: f32 = -1.0;
-
-    /// The `(buy, sell)` split of a `volume` pair, or `None` when only a total is known.
-    pub fn buy_sell(volume: (f32, f32)) -> Option<(f32, f32)> {
-        if volume.0 < 0.0 { None } else { Some(volume) }
-    }
-
-    /// `volume` narrowed to `f32` for drawing and for the per-bar `f32` indicator series.
-    pub fn volume_f32(&self) -> (f32, f32) {
-        (self.volume.0 as f32, self.volume.1 as f32)
-    }
-
-    /// Total traded volume of a `volume` pair, with or without a buy/sell split.
-    pub fn total_volume(volume: (f32, f32)) -> f32 {
-        match Self::buy_sell(volume) {
-            Some((buy, sell)) => buy + sell,
-            None => volume.1,
-        }
-    }
-
     pub fn new(
         time: u64,
         open: f32,
         high: f32,
         low: f32,
         close: f32,
-        volume: (f32, f32),
+        volume: VolumeSplit,
         min_ticksize: MinTicksize,
     ) -> Self {
         Self {
@@ -810,7 +879,7 @@ impl Kline {
             high: Price::from_f32(high).round_to_min_tick(MinTicksize::from(min_ticksize)),
             low: Price::from_f32(low).round_to_min_tick(MinTicksize::from(min_ticksize)),
             close: Price::from_f32(close).round_to_min_tick(MinTicksize::from(min_ticksize)),
-            volume: (f64::from(volume.0), f64::from(volume.1)),
+            volume,
         }
     }
 }
@@ -1630,5 +1699,34 @@ mod tests {
             .timestamp_millis() as u64;
         assert_eq!(Timeframe::MN1.next_bucket_start(dec25_start), jan26_start);
         assert_eq!(Timeframe::MN1.prev_bucket_start(jan26_start), dec25_start);
+    }
+
+    #[test]
+    fn test_volume_split_high_volume_f64_precision() {
+        let mut vol = VolumeSplit::BuySell {
+            buy: 1e8,
+            sell: 1e8,
+        };
+        for _ in 0..1_000_000 {
+            vol.add_trade(0.001, false);
+        }
+        let (buy, sell) = vol.buy_sell().expect("BuySell variant expected");
+        let delta = buy - sell;
+        assert!(
+            (delta - 1000.0).abs() < 0.01,
+            "expected f64 delta near 1000.0 at 1e8 baseline, got {delta}"
+        );
+
+        let mut extreme = VolumeSplit::BuySell {
+            buy: 1e12,
+            sell: 1e12,
+        };
+        extreme.add_trade(0.001, false);
+        let (b2, s2) = extreme.buy_sell().expect("BuySell variant expected");
+        assert!(
+            ((b2 - s2) - 0.001).abs() < 1e-3,
+            "expected f64 to distinguish 0.001 trade at 1e12 baseline, got {}",
+            b2 - s2
+        );
     }
 }

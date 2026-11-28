@@ -1,7 +1,7 @@
 use hawk_terminal::data::chart::ViewMode;
 use hawk_terminal::data::chart::kline::{KlineChartKind, TpoColorScheme, TpoElementColor};
-use hawk_terminal::exchange::Kline;
 use hawk_terminal::exchange::util::Price;
+use hawk_terminal::exchange::{Kline, VolumeSplit};
 use hawk_terminal::profile::session::{
     SessionCluster, SessionPeriod, apply_session_clusters, group_candles_by_period,
     merge_adjacent_clusters, period_bounds_utc, split_cluster,
@@ -17,7 +17,10 @@ fn make_kline(open_time: i64, open: f64, high: f64, low: f64, close: f64, volume
         high: Price::from_f32(high as f32),
         low: Price::from_f32(low as f32),
         close: Price::from_f32(close as f32),
-        volume: (volume * 0.5, volume * 0.5),
+        volume: VolumeSplit::BuySell {
+            buy: volume * 0.5,
+            sell: volume * 0.5,
+        },
     }
 }
 

@@ -498,7 +498,10 @@ mod tests {
             high: exchange::util::Price::from_f32(56000.0),
             low: exchange::util::Price::from_f32(50500.0),
             close: exchange::util::Price::from_f32(52000.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         };
         assert!(alert.check_kline_extremes(&kline));
         alert.trigger(Some(kline.time));
@@ -522,7 +525,10 @@ mod tests {
             high: exchange::util::Price::from_f32(54500.0),
             low: exchange::util::Price::from_f32(49000.0),
             close: exchange::util::Price::from_f32(53000.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         };
         assert!(alert.check_kline_extremes(&kline));
     }
@@ -543,7 +549,10 @@ mod tests {
             high: exchange::util::Price::from_f32(54000.0),
             low: exchange::util::Price::from_f32(50500.0),
             close: exchange::util::Price::from_f32(53000.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         };
         assert!(!alert.check_kline_extremes(&kline));
     }

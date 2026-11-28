@@ -34,8 +34,8 @@ use std::{
 use tokio::sync::Mutex;
 
 use crate::trades::cache::{
-    USE_BINARY_CACHE, load_intraday_trades_from_cache, load_raw_trades_from_cache,
-    save_raw_trades_to_cache, slice_cached_trades,
+    USE_BINARY_CACHE, load_intraday_trades_from_cache_async, load_raw_trades_from_cache_async,
+    save_raw_trades_to_cache_async, slice_cached_trades,
 };
 
 const WS_DOMAIN: &str = "ws.okx.com";
@@ -500,7 +500,7 @@ pub fn connect_kline_stream(
                                             high,
                                             low,
                                             close,
-                                            (-1.0, volume_in_display),
+                                            crate::VolumeSplit::Total(f64::from(volume_in_display)),
                                             ticker_info.min_ticksize,
                                         );
                                         let _ = output
@@ -845,7 +845,7 @@ pub async fn fetch_klines(
             high,
             low,
             close,
-            (-1.0, volume_in_display),
+            crate::VolumeSplit::Total(f64::from(volume_in_display)),
             ticker_info.min_ticksize,
         );
 
@@ -915,7 +915,8 @@ pub async fn get_hist_trades(
     base_path: PathBuf,
 ) -> Result<Vec<Trade>, AdapterError> {
     if USE_BINARY_CACHE
-        && let Some(trades) = load_raw_trades_from_cache(&base_path, &ticker_info, date)
+        && let Some(trades) =
+            load_raw_trades_from_cache_async(base_path.clone(), ticker_info, date).await
     {
         log::info!(
             "Using binary cached OKX trades for {date} ({} trades)",
@@ -1067,7 +1068,9 @@ pub async fn get_hist_trades(
 
     if USE_BINARY_CACHE
         && !trades.is_empty()
-        && let Err(e) = save_raw_trades_to_cache(&base_path, &ticker_info, date, &trades)
+        && let Err(e) =
+            save_raw_trades_to_cache_async(base_path.clone(), ticker_info, date, trades.clone())
+                .await
     {
         log::warn!("Failed to save OKX binary cache: {e}");
     }
@@ -1083,10 +1086,12 @@ async fn fetch_trades_from_intraday_cache_or_rest(
     day_end_fallback: u64,
 ) -> Result<(Vec<Trade>, u64), AdapterError> {
     let cached =
-        load_intraday_trades_from_cache(data_path, &ticker_info, target_date).unwrap_or_default();
-    if !cached.is_empty() {
-        let t_first = cached.first().unwrap().time;
-        let t_last = cached.last().unwrap().time;
+        load_intraday_trades_from_cache_async(data_path.to_path_buf(), ticker_info, target_date)
+            .await
+            .unwrap_or_default();
+    if let (Some(first_trade), Some(last_trade)) = (cached.first(), cached.last()) {
+        let t_first = first_trade.time;
+        let t_last = last_trade.time;
 
         if from_time < t_first {
             return Ok((Vec::new(), t_first));
@@ -1112,17 +1117,19 @@ pub async fn fetch_trades(
     data_path: PathBuf,
 ) -> Result<(Vec<Trade>, u64), AdapterError> {
     let today_date = chrono::Utc::now().date_naive();
-    let today_midnight = today_date.and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let today_midnight_ms = today_date
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| dt.and_utc().timestamp_millis())
+        .unwrap_or(0);
 
     let next_day_start = today_date
         .succ_opt()
         .unwrap_or(today_date)
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis() as u64;
+        .map(|dt| dt.and_utc().timestamp_millis() as u64)
+        .unwrap_or(from_time.saturating_add(86_400_000));
 
-    if from_time as i64 >= today_midnight.timestamp_millis() {
+    if from_time as i64 >= today_midnight_ms {
         return fetch_trades_from_intraday_cache_or_rest(
             ticker_info,
             from_time,
@@ -1141,9 +1148,8 @@ pub async fn fetch_trades(
         .succ_opt()
         .unwrap_or(from_date)
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis() as u64;
+        .map(|dt| dt.and_utc().timestamp_millis() as u64)
+        .unwrap_or(from_time.saturating_add(86_400_000));
 
     let max_days = crate::fetcher::trade_history_lookback_days() as i64;
     let cutoff_date = chrono::Utc::now().date_naive() - chrono::Duration::days(max_days);
@@ -1156,7 +1162,8 @@ pub async fn fetch_trades(
 
     // Check if recent past day is already completely cached in intraday cache
     if is_recent
-        && let Some(cached) = load_intraday_trades_from_cache(&data_path, &ticker_info, from_date)
+        && let Some(cached) =
+            load_intraday_trades_from_cache_async(data_path.clone(), ticker_info, from_date).await
         && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
     {
         let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
@@ -1165,7 +1172,13 @@ pub async fn fetch_trades(
             && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
             && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
         if is_full {
-            let _ = save_raw_trades_to_cache(&data_path, &ticker_info, from_date, &cached);
+            let _ = save_raw_trades_to_cache_async(
+                data_path.clone(),
+                ticker_info,
+                from_date,
+                cached.clone(),
+            )
+            .await;
             return Ok((cached, next_day_start));
         }
     }

@@ -19,7 +19,7 @@ use iced_futures::{
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sonic_rs::{JsonValueTrait, to_object_iter_unchecked};
+use sonic_rs::JsonValueTrait;
 
 use std::{collections::HashMap, sync::LazyLock, time::Duration};
 use tokio::sync::Mutex;
@@ -580,7 +580,7 @@ pub async fn fetch_klines(
                         kline.high,
                         kline.low,
                         kline.close,
-                        (Kline::NO_BUY_SELL_SPLIT, volume),
+                        crate::VolumeSplit::Total(f64::from(volume)),
                         ticker_info.min_ticksize,
                     )
                 })
@@ -645,7 +645,7 @@ pub async fn fetch_klines(
                         high,
                         low,
                         close,
-                        (-1.0, normalized_vol),
+                        crate::VolumeSplit::Total(f64::from(normalized_vol)),
                         ticker_info.min_ticksize,
                     ))
                 })
@@ -700,7 +700,7 @@ fn feed_de(
     let mut ts: Option<u64> = None;
     let mut data_faststr: Option<sonic_rs::FastStr> = None;
 
-    let iter: sonic_rs::ObjectJsonIter = unsafe { to_object_iter_unchecked(slice) };
+    let iter = sonic_rs::to_object_iter(slice);
     let mut topic_ticker: Option<Ticker> = ticker;
 
     for elem in iter {
@@ -1065,7 +1065,7 @@ pub fn connect_kline_stream(
                                                     k.high,
                                                     k.low,
                                                     k.close,
-                                                    (-1.0, normalized_vol),
+                                                    crate::VolumeSplit::Total(f64::from(normalized_vol)),
                                                     ticker_info.min_ticksize,
                                                 );
 
@@ -1123,9 +1123,8 @@ pub async fn fetch_trades(
         .succ_opt()
         .unwrap_or(from_date)
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis() as u64;
+        .map(|dt| dt.and_utc().timestamp_millis() as u64)
+        .unwrap_or(from_time.saturating_add(86_400_000));
 
     let _ = ticker_info;
     Ok((Vec::new(), next_day_start))
@@ -1325,5 +1324,16 @@ mod tests {
         assert_eq!(snapshot.data.asks[0].qty, 1.5);
         assert_eq!(snapshot.data.bids[0].price, 64999.0);
         assert_eq!(snapshot.data.bids[0].qty, 3.0);
+    }
+
+    #[test]
+    fn test_mexc_feed_de_rejects_invalid_utf8_and_truncated_json() {
+        let invalid_utf8: &[u8] = &[0x7b, 0xff, 0xfe, 0x7d];
+        let res = feed_de(invalid_utf8, None, MarketKind::LinearPerps);
+        assert!(matches!(res, Err(AdapterError::ParseError(_))));
+
+        let truncated = br#"{"channel":"push.deal","data":"#;
+        let res_trunc = feed_de(truncated, None, MarketKind::LinearPerps);
+        assert!(matches!(res_trunc, Err(AdapterError::ParseError(_))));
     }
 }

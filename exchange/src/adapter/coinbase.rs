@@ -3,7 +3,7 @@ use crate::{
     adapter::{AdapterError, Event, StreamKind, StreamTicksize},
     depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
     limiter::HTTP_CLIENT,
-    trades::cache::{load_intraday_trades_from_cache, save_raw_trades_to_cache},
+    trades::cache::{load_intraday_trades_from_cache_async, save_raw_trades_to_cache_async},
 };
 
 use super::super::{
@@ -223,7 +223,7 @@ pub async fn fetch_klines(
             high,
             low,
             close,
-            (volume, volume * 0.5),
+            crate::VolumeSplit::Total(f64::from(volume)),
             ticker_info.min_ticksize,
         );
         klines.push(kline);
@@ -244,12 +244,12 @@ pub async fn fetch_trades(
         .succ_opt()
         .unwrap_or(today_date)
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis() as u64;
+        .map(|dt| dt.and_utc().timestamp_millis() as u64)
+        .unwrap_or(from_time.saturating_add(86_400_000));
 
     // Check intraday cache
-    if let Some(cached) = load_intraday_trades_from_cache(&data_path, &ticker_info, today_date)
+    if let Some(cached) =
+        load_intraday_trades_from_cache_async(data_path.clone(), ticker_info, today_date).await
         && !cached.is_empty()
     {
         return Ok((cached, next_day_start));
@@ -300,7 +300,8 @@ pub async fn fetch_trades(
     }
 
     trades.sort_by_key(|t| t.time);
-    let _ = save_raw_trades_to_cache(&data_path, &ticker_info, today_date, &trades);
+    let _ =
+        save_raw_trades_to_cache_async(data_path, ticker_info, today_date, trades.clone()).await;
     Ok((trades, next_day_start))
 }
 
@@ -619,7 +620,9 @@ pub fn connect_kline_stream(
                                                         high,
                                                         low,
                                                         close,
-                                                        (volume, volume * 0.5),
+                                                        crate::VolumeSplit::Total(f64::from(
+                                                            volume,
+                                                        )),
                                                         ticker_info.min_ticksize,
                                                     );
 

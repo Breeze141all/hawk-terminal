@@ -124,9 +124,13 @@ pub fn decode_trades_binary(compressed_bytes: &[u8]) -> Result<Vec<Trade>, Adapt
     let mut trades = Vec::with_capacity(count);
     let (chunks, _) = payload.as_chunks::<TRADE_RECORD_SIZE>();
     for chunk in chunks {
-        let time = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-        let price_units = i64::from_le_bytes(chunk[8..16].try_into().unwrap());
-        let qty = f32::from_le_bytes(chunk[16..20].try_into().unwrap());
+        let time = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let price_units = i64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        let qty = f32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
         let is_sell = chunk[20] != 0;
 
         trades.push(Trade {
@@ -320,6 +324,52 @@ pub fn merge_intraday_trades(existing: &[Trade], new_trades: &[Trade]) -> Vec<Tr
     merge_intraday_trades_with_diff(existing, new_trades).0
 }
 
+fn persist_atomic(target: &Path, bytes: &[u8]) -> Result<(), AdapterError> {
+    use std::io::Write;
+
+    let parent = target.parent().ok_or_else(|| {
+        AdapterError::ParseError(format!("Invalid cache path without parent: {target:?}"))
+    })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| AdapterError::ParseError(format!("Failed to create dir: {e}")))?;
+
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache");
+    let prefix = format!(".{stem}.tmp.{}.", std::process::id());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(parent)
+        .map_err(|e| {
+            AdapterError::ParseError(format!("Failed to create temp binary cache: {e}"))
+        })?;
+    tmp.write_all(bytes)
+        .and_then(|()| tmp.flush())
+        .map_err(|e| AdapterError::ParseError(format!("Failed to write temp binary cache: {e}")))?;
+
+    let mut attempt = 0u32;
+    loop {
+        match tmp.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                let is_retryable = err.error.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.error.raw_os_error(), Some(5) | Some(32));
+                if is_retryable && attempt < 8 {
+                    attempt += 1;
+                    tmp = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(AdapterError::ParseError(format!(
+                    "Failed to persist binary cache {target:?}: {}",
+                    err.error
+                )));
+            }
+        }
+    }
+}
+
 fn write_intraday_trades_to_disk(
     base_data_path: &Path,
     ticker_info: &TickerInfo,
@@ -330,10 +380,6 @@ fn write_intraday_trades_to_disk(
         return Ok(());
     }
     let base_bin_path = intraday_raw_trade_bin_path(base_data_path, ticker_info, date);
-    if let Some(parent) = base_bin_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| AdapterError::ParseError(format!("Failed to create dir: {e}")))?;
-    }
 
     let disk_existing = if base_bin_path.exists()
         && let Ok(bytes) = std::fs::read(&base_bin_path)
@@ -345,24 +391,9 @@ fn write_intraday_trades_to_disk(
     };
 
     let merged = merge_intraday_trades(&disk_existing, trades_to_persist);
-
     let compressed = encode_trades_binary(&merged);
-    let temp_bin_path = base_bin_path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-    if let Err(e) = std::fs::write(&temp_bin_path, &compressed) {
-        return Err(AdapterError::ParseError(format!(
-            "Failed to write temp binary cache {:?}: {e}",
-            temp_bin_path
-        )));
-    }
-    if base_bin_path.exists() {
-        let _ = std::fs::remove_file(&base_bin_path);
-    }
-    if let Err(e) = std::fs::rename(&temp_bin_path, &base_bin_path) {
-        let _ = std::fs::remove_file(&temp_bin_path);
-        return Err(AdapterError::ParseError(format!(
-            "Failed to rename {temp_bin_path:?} to {base_bin_path:?}: {e}"
-        )));
-    }
+    persist_atomic(&base_bin_path, &compressed)?;
+
     log::info!(
         "Saved {} intraday trades to binary cache {:?}",
         merged.len(),
@@ -515,33 +546,70 @@ pub fn save_raw_trades_to_cache(
         return Ok(());
     }
     let base_bin_path = raw_trade_bin_path(base_data_path, ticker_info, date);
-    if let Some(parent) = base_bin_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| AdapterError::ParseError(format!("Failed to create dir: {e}")))?;
-    }
     let compressed = encode_trades_binary(trades);
-    let temp_bin_path = base_bin_path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-    if let Err(e) = std::fs::write(&temp_bin_path, &compressed) {
-        return Err(AdapterError::ParseError(format!(
-            "Failed to write temp binary cache {:?}: {e}",
-            temp_bin_path
-        )));
-    }
-    if base_bin_path.exists() {
-        let _ = std::fs::remove_file(&base_bin_path);
-    }
-    if let Err(e) = std::fs::rename(&temp_bin_path, &base_bin_path) {
-        let _ = std::fs::remove_file(&temp_bin_path);
-        return Err(AdapterError::ParseError(format!(
-            "Failed to rename {temp_bin_path:?} to {base_bin_path:?}: {e}"
-        )));
-    }
+    persist_atomic(&base_bin_path, &compressed)?;
     log::info!(
         "Saved {} trades to binary cache {:?}",
         trades.len(),
         base_bin_path
     );
     Ok(())
+}
+
+/// Non-blocking wrapper around [`load_intraday_trades_from_cache`] for async contexts.
+pub async fn load_intraday_trades_from_cache_async(
+    base_data_path: PathBuf,
+    ticker_info: TickerInfo,
+    date: chrono::NaiveDate,
+) -> Option<Vec<Trade>> {
+    tokio::task::spawn_blocking(move || {
+        load_intraday_trades_from_cache(&base_data_path, &ticker_info, date)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Non-blocking wrapper around [`load_raw_trades_from_cache`] for async contexts.
+pub async fn load_raw_trades_from_cache_async(
+    base_data_path: PathBuf,
+    ticker_info: TickerInfo,
+    date: chrono::NaiveDate,
+) -> Option<Vec<Trade>> {
+    tokio::task::spawn_blocking(move || {
+        load_raw_trades_from_cache(&base_data_path, &ticker_info, date)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Non-blocking wrapper around [`save_raw_trades_to_cache`] for async contexts.
+pub async fn save_raw_trades_to_cache_async(
+    base_data_path: PathBuf,
+    ticker_info: TickerInfo,
+    date: chrono::NaiveDate,
+    trades: Vec<Trade>,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        save_raw_trades_to_cache(&base_data_path, &ticker_info, date, &trades)
+    })
+    .await
+    .map_err(|e| AdapterError::ParseError(format!("Cache save task failed: {e}")))?
+}
+
+/// Non-blocking wrapper around [`save_intraday_trades_to_cache`] for async contexts.
+pub async fn save_intraday_trades_to_cache_async(
+    base_data_path: PathBuf,
+    ticker_info: TickerInfo,
+    date: chrono::NaiveDate,
+    trades: Vec<Trade>,
+) -> Result<(), AdapterError> {
+    tokio::task::spawn_blocking(move || {
+        save_intraday_trades_to_cache(&base_data_path, &ticker_info, date, &trades)
+    })
+    .await
+    .map_err(|e| AdapterError::ParseError(format!("Intraday cache save task failed: {e}")))?
 }
 
 #[cfg(test)]

@@ -85,11 +85,9 @@ impl KlineDataPoint {
         }
         self.kline.close = trade.price;
 
-        if trade.is_sell {
-            self.kline.volume.1 += f64::from(trade.qty);
-        } else {
-            self.kline.volume.0 += f64::from(trade.qty);
-        }
+        self.kline
+            .volume
+            .add_trade(f64::from(trade.qty), trade.is_sell);
 
         self.footprint.add_trade_to_nearest_bin(trade, step);
     }
@@ -124,8 +122,7 @@ impl KlineDataPoint {
         tick_size: PriceStep,
         now_ms: u64,
     ) -> bool {
-        let total_vol = self.kline.volume.0 + self.kline.volume.1;
-        if total_vol == 0.0 {
+        if self.kline.volume.is_zero() {
             return true;
         }
         if self.footprint.is_empty() {
@@ -433,7 +430,13 @@ impl KlineTrades {
     /// with delta distribution reflecting buy/sell aggression.
     pub fn simulate_from_kline(kline: &Kline, step: PriceStep) -> Self {
         let mut footprint = Self::new();
-        let (total_buy, total_sell) = kline.volume_f32();
+        let (total_buy, total_sell) = match kline.volume.buy_sell() {
+            Some((b, s)) => (b as f32, s as f32),
+            None => {
+                let half = (kline.volume.total() * 0.5) as f32;
+                (half, half)
+            }
+        };
         let total_vol = total_buy + total_sell;
         if total_vol <= 0.0 {
             return footprint;
@@ -1568,11 +1571,12 @@ impl NPoc {
 }
 
 pub const FOOTPRINT_CACHE_MAGIC: &[u8; 4] = b"FPCB";
+pub const FOOTPRINT_CACHE_VERSION: u16 = 2;
 
 pub fn encode_footprint_datapoints(datapoints: &[(u64, KlineDataPoint)]) -> Vec<u8> {
     let mut raw = Vec::new();
     raw.extend_from_slice(FOOTPRINT_CACHE_MAGIC);
-    raw.extend_from_slice(&1u16.to_le_bytes());
+    raw.extend_from_slice(&FOOTPRINT_CACHE_VERSION.to_le_bytes());
     raw.extend_from_slice(&(datapoints.len() as u32).to_le_bytes());
 
     for (timestamp, dp) in datapoints {
@@ -1582,9 +1586,17 @@ pub fn encode_footprint_datapoints(datapoints: &[(u64, KlineDataPoint)]) -> Vec<
         raw.extend_from_slice(&dp.kline.high.units.to_le_bytes());
         raw.extend_from_slice(&dp.kline.low.units.to_le_bytes());
         raw.extend_from_slice(&dp.kline.close.units.to_le_bytes());
-        // The cache format stores 4-byte f32 volumes; keep it so existing caches load.
-        raw.extend_from_slice(&(dp.kline.volume.0 as f32).to_le_bytes());
-        raw.extend_from_slice(&(dp.kline.volume.1 as f32).to_le_bytes());
+        match dp.kline.volume {
+            exchange::VolumeSplit::Total(total) => {
+                raw.push(0);
+                raw.extend_from_slice(&total.to_le_bytes());
+            }
+            exchange::VolumeSplit::BuySell { buy, sell } => {
+                raw.push(1);
+                raw.extend_from_slice(&buy.to_le_bytes());
+                raw.extend_from_slice(&sell.to_le_bytes());
+            }
+        }
         raw.push(if dp.trades_fetched { 1 } else { 0 });
 
         raw.extend_from_slice(&dp.footprint.first_trade_t().unwrap_or(0).to_le_bytes());
@@ -1630,9 +1642,82 @@ pub fn encode_footprint_datapoints(datapoints: &[(u64, KlineDataPoint)]) -> Vec<
     lz4_flex::compress_prepend_size(&raw)
 }
 
+const MAX_DECOMPRESSED_FOOTPRINT_BYTES: usize = 256 * 1024 * 1024;
+const LZ4_MAX_EXPANSION: usize = 255;
+
+struct ByteCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let end = self
+            .pos
+            .checked_add(N)
+            .ok_or_else(|| "Buffer offset overflow".to_string())?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or_else(|| "Unexpected EOF in footprint cache".to_string())?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_bytes::<1>()?[0])
+    }
+
+    fn read_u16_le(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.read_bytes::<2>()?))
+    }
+
+    fn read_u32_le(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.read_bytes::<4>()?))
+    }
+
+    fn read_u64_le(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.read_bytes::<8>()?))
+    }
+
+    fn read_i64_le(&mut self) -> Result<i64, String> {
+        Ok(i64::from_le_bytes(self.read_bytes::<8>()?))
+    }
+
+    fn read_f32_le(&mut self) -> Result<f32, String> {
+        Ok(f32::from_le_bytes(self.read_bytes::<4>()?))
+    }
+
+    fn read_f64_le(&mut self) -> Result<f64, String> {
+        Ok(f64::from_le_bytes(self.read_bytes::<8>()?))
+    }
+}
+
 pub fn decode_footprint_datapoints(
     compressed: &[u8],
 ) -> Result<Vec<(u64, KlineDataPoint)>, String> {
+    let claimed_size = compressed
+        .first_chunk::<4>()
+        .map(|b| u32::from_le_bytes(*b) as usize)
+        .ok_or_else(|| "Footprint cache data too short".to_string())?;
+    if claimed_size > MAX_DECOMPRESSED_FOOTPRINT_BYTES
+        || claimed_size > compressed.len().saturating_mul(LZ4_MAX_EXPANSION)
+    {
+        return Err(format!(
+            "Footprint cache claims implausible decompressed size: {claimed_size} bytes"
+        ));
+    }
+
     let decompressed = lz4_flex::decompress_size_prepended(compressed)
         .map_err(|e| format!("Decompress footprint cache failed: {e}"))?;
 
@@ -1640,71 +1725,73 @@ pub fn decode_footprint_datapoints(
         return Err("Footprint cache data too short".into());
     }
 
-    if &decompressed[0..4] != FOOTPRINT_CACHE_MAGIC {
+    let mut cur = ByteCursor::new(&decompressed);
+    let magic = cur.read_bytes::<4>()?;
+    if &magic != FOOTPRINT_CACHE_MAGIC {
         return Err("Footprint cache magic mismatch".into());
     }
 
-    let _version = u16::from_le_bytes(decompressed[4..6].try_into().unwrap());
-    let count = u32::from_le_bytes(decompressed[6..10].try_into().unwrap()) as usize;
+    let version = cur.read_u16_le()?;
+    if version != 1 && version != FOOTPRINT_CACHE_VERSION {
+        return Err(format!("Unsupported footprint cache version: {version}"));
+    }
+    let count = cur.read_u32_le()? as usize;
 
     const MIN_CANDLE_HEADER_BYTES: usize = 66;
-    let max_possible_count = decompressed.len().saturating_sub(10) / MIN_CANDLE_HEADER_BYTES;
+    let max_possible_count = cur.remaining() / MIN_CANDLE_HEADER_BYTES;
     if count > max_possible_count {
         return Err(format!(
             "Corrupt footprint cache: count {count} exceeds buffer bounds"
         ));
     }
 
-    let mut cursor = 10;
     let mut datapoints = Vec::with_capacity(count);
 
     for _ in 0..count {
-        if cursor + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 4 + 1 + 8 + 8 + 1 > decompressed.len() {
-            return Err("Unexpected EOF in candle header".into());
-        }
+        let timestamp = cur.read_u64_le()?;
+        let kline_time = cur.read_u64_le()?;
+        let open_units = cur.read_i64_le()?;
+        let high_units = cur.read_i64_le()?;
+        let low_units = cur.read_i64_le()?;
+        let close_units = cur.read_i64_le()?;
+        let volume = if version == 1 {
+            let vol_buy = cur.read_f32_le()?;
+            let vol_sell = cur.read_f32_le()?;
+            if vol_buy < 0.0 {
+                exchange::VolumeSplit::Total(f64::from(vol_sell))
+            } else {
+                exchange::VolumeSplit::BuySell {
+                    buy: f64::from(vol_buy),
+                    sell: f64::from(vol_sell),
+                }
+            }
+        } else {
+            let tag = cur.read_u8()?;
+            match tag {
+                0 => exchange::VolumeSplit::Total(cur.read_f64_le()?),
+                1 => {
+                    let buy = cur.read_f64_le()?;
+                    let sell = cur.read_f64_le()?;
+                    exchange::VolumeSplit::BuySell { buy, sell }
+                }
+                other => {
+                    return Err(format!(
+                        "Invalid VolumeSplit tag in footprint cache: {other}"
+                    ));
+                }
+            }
+        };
+        let trades_fetched = cur.read_u8()? != 0;
 
-        let timestamp = u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let kline_time = u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let open_units = i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let high_units = i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let low_units = i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let close_units = i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let vol_buy = f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-        cursor += 4;
-        let vol_sell = f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-        cursor += 4;
-        let trades_fetched = decompressed[cursor] != 0;
-        cursor += 1;
-
-        let first_t = u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-        let last_t = u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-        cursor += 8;
-
-        let has_poc = decompressed[cursor] != 0;
-        cursor += 1;
+        let first_t = cur.read_u64_le()?;
+        let last_t = cur.read_u64_le()?;
+        let has_poc = cur.read_u8()? != 0;
 
         let poc = if has_poc {
-            if cursor + 8 + 4 + 1 + 8 > decompressed.len() {
-                return Err("Unexpected EOF in POC".into());
-            }
-            let poc_price_units =
-                i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-            let poc_volume =
-                f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-            cursor += 4;
-            let npoc_tag = decompressed[cursor];
-            cursor += 1;
-            let npoc_filled_at =
-                u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
+            let poc_price_units = cur.read_i64_le()?;
+            let poc_volume = cur.read_f32_le()?;
+            let npoc_tag = cur.read_u8()?;
+            let npoc_filled_at = cur.read_u64_le()?;
 
             let status = match npoc_tag {
                 1 => NPoc::Naked,
@@ -1723,15 +1810,10 @@ pub fn decode_footprint_datapoints(
             None
         };
 
-        if cursor + 4 > decompressed.len() {
-            return Err("Unexpected EOF in clusters count".into());
-        }
-        let clusters_count =
-            u32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap()) as usize;
-        cursor += 4;
+        let clusters_count = cur.read_u32_le()? as usize;
 
         const CLUSTER_RECORD_SIZE: usize = 40;
-        if clusters_count > (decompressed.len() - cursor) / CLUSTER_RECORD_SIZE {
+        if clusters_count > cur.remaining() / CLUSTER_RECORD_SIZE {
             return Err("Corrupted cache: clusters count exceeds available buffer".into());
         }
 
@@ -1739,28 +1821,13 @@ pub fn decode_footprint_datapoints(
         trades_map.reserve(clusters_count);
 
         for _ in 0..clusters_count {
-            if cursor + 8 + 4 + 4 + 8 + 8 + 4 + 4 > decompressed.len() {
-                return Err("Unexpected EOF in cluster entry".into());
-            }
-            let price_units =
-                i64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-            let buy_qty = f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-            cursor += 4;
-            let sell_qty = f32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap());
-            cursor += 4;
-            let first_time =
-                u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-            let last_time =
-                u64::from_le_bytes(decompressed[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-            let buy_count =
-                u32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap()) as usize;
-            cursor += 4;
-            let sell_count =
-                u32::from_le_bytes(decompressed[cursor..cursor + 4].try_into().unwrap()) as usize;
-            cursor += 4;
+            let price_units = cur.read_i64_le()?;
+            let buy_qty = cur.read_f32_le()?;
+            let sell_qty = cur.read_f32_le()?;
+            let first_time = cur.read_u64_le()?;
+            let last_time = cur.read_u64_le()?;
+            let buy_count = cur.read_u32_le()? as usize;
+            let sell_count = cur.read_u32_le()? as usize;
 
             trades_map.insert(
                 Price { units: price_units },
@@ -1788,11 +1855,10 @@ pub fn decode_footprint_datapoints(
             high: Price { units: high_units },
             low: Price { units: low_units },
             close: Price { units: close_units },
-            volume: (f64::from(vol_buy), f64::from(vol_sell)),
+            volume,
         };
 
-        let valid_fetched =
-            trades_fetched && (!footprint.is_empty() || (vol_buy + vol_sell) == 0.0);
+        let valid_fetched = trades_fetched && (!footprint.is_empty() || kline.volume.is_zero());
 
         datapoints.push((
             timestamp,
@@ -1840,9 +1906,9 @@ pub fn load_daily_footprint(path: &Path) -> Option<Vec<(u64, KlineDataPoint)>> {
     match std::fs::read(&target_path) {
         Ok(bytes) => match decode_footprint_datapoints(&bytes) {
             Ok(dps) => {
-                let has_empty_volume_candles = dps.iter().any(|(_, dp)| {
-                    (dp.kline.volume.0 + dp.kline.volume.1) > 0.0 && dp.footprint.is_empty()
-                });
+                let has_empty_volume_candles = dps
+                    .iter()
+                    .any(|(_, dp)| !dp.kline.volume.is_zero() && dp.footprint.is_empty());
                 if has_empty_volume_candles {
                     log::warn!(
                         "Footprint cache {:?} has missing candle clusters, removing incomplete cache",
@@ -1981,7 +2047,7 @@ mod tests {
                 high: Price { units: 0 },
                 low: Price { units: 0 },
                 close: Price { units: 0 },
-                volume: (0.0, 0.0),
+                volume: exchange::VolumeSplit::default(),
             },
             footprint: KlineTrades::new(),
             trades_fetched: true,
@@ -1994,11 +2060,8 @@ mod tests {
 
         // With an f32 volume every 0.001 added to 50k rounded away.
         let expected = 50_000.0 + 1_000_000.0 * f64::from(0.001f32);
-        assert!(
-            (dp.kline.volume.0 - expected).abs() < 1e-6,
-            "{}",
-            dp.kline.volume.0
-        );
+        let (buy, _) = dp.kline.volume.buy_sell().unwrap();
+        assert!((buy - expected).abs() < 1e-6, "{buy}");
     }
 
     #[test]
@@ -2139,7 +2202,10 @@ mod tests {
                 close: Price {
                     units: 58300_00000000,
                 },
-                volume: (15.5, 12.3),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 15.5,
+                    sell: 12.3,
+                },
             },
             footprint: KlineTrades::new(),
             trades_fetched: true,
@@ -2190,8 +2256,7 @@ mod tests {
         assert_eq!(dp_orig.kline.high.units, dp_dec.kline.high.units);
         assert_eq!(dp_orig.kline.low.units, dp_dec.kline.low.units);
         assert_eq!(dp_orig.kline.close.units, dp_dec.kline.close.units);
-        // The cache stores volumes as f32, so they round-trip at f32 precision.
-        assert_eq!(dp_orig.kline.volume_f32(), dp_dec.kline.volume_f32());
+        assert_eq!(dp_orig.kline.volume, dp_dec.kline.volume);
         assert_eq!(dp_orig.trades_fetched, dp_dec.trades_fetched);
 
         let poc_orig = dp_orig.footprint.poc.as_ref().unwrap();
@@ -2232,7 +2297,10 @@ mod tests {
                 high: Price::from_f32(61000.0),
                 low: Price::from_f32(59000.0),
                 close: Price::from_f32(60500.0),
-                volume: (100.0, 100.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 100.0,
+                    sell: 100.0,
+                },
             },
             footprint: KlineTrades::new(),
             trades_fetched: true,
@@ -2264,7 +2332,10 @@ mod tests {
                 high: Price::from_f32(83443.0),
                 low: Price::from_f32(82500.1),
                 close: Price::from_f32(82800.0),
-                volume: (100.0, 100.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 100.0,
+                    sell: 100.0,
+                },
             },
             footprint: KlineTrades::new(),
             trades_fetched: false,
@@ -2342,7 +2413,10 @@ mod tests {
             high: Price::from_f32(110.0),
             low: Price::from_f32(90.0),
             close: Price::from_f32(105.0),
-            volume: (60.0, 40.0), // 60 buy, 40 sell -> total 100
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 60.0,
+                sell: 40.0,
+            }, // 60 buy, 40 sell -> total 100
         };
         let step = PriceStep::from_f32(1.0);
         let footprint = KlineTrades::simulate_from_kline(&kline, step);
@@ -2392,7 +2466,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(95.0),
             close: Price::from_f32(102.0),
-            volume: (75.0, 25.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 75.0,
+                sell: 25.0,
+            },
         };
         let step = PriceStep::from_f32(1.0);
         let footprint = KlineTrades::simulate_from_kline(&kline, step);
@@ -2432,7 +2509,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(95.0),
             close: Price::from_f32(102.0),
-            volume: (50.0, 50.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 50.0,
+                sell: 50.0,
+            },
         };
         let step = PriceStep::from_f32(1.0);
         let footprint = KlineTrades::simulate_from_kline(&kline, step);
@@ -2453,5 +2533,142 @@ mod tests {
 
         let _ = std::fs::remove_file(&target_path);
         let _ = std::fs::remove_dir(&temp_dir);
+    }
+
+    #[test]
+    fn test_decode_footprint_rejects_lz4_size_prefix_bomb() {
+        let bomb: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+        let err = decode_footprint_datapoints(&bomb).unwrap_err();
+        assert!(
+            err.contains("implausible decompressed size"),
+            "unexpected err: {err}"
+        );
+
+        let too_short: [u8; 3] = [1, 2, 3];
+        assert!(decode_footprint_datapoints(&too_short).is_err());
+    }
+
+    #[test]
+    fn test_decode_footprint_rejects_every_truncation_boundary() {
+        let mut dp = KlineDataPoint {
+            kline: Kline {
+                time: 1_726_210_800_000,
+                open: Price::from_f32(58000.0),
+                high: Price::from_f32(58500.0),
+                low: Price::from_f32(57900.0),
+                close: Price::from_f32(58300.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 15.5,
+                    sell: 12.3,
+                },
+            },
+            footprint: KlineTrades::new(),
+            trades_fetched: true,
+        };
+        dp.footprint.add_trade_to_nearest_bin(
+            &Trade {
+                time: 1_726_210_800_100,
+                is_sell: false,
+                price: Price::from_f32(58000.0),
+                qty: 10.0,
+            },
+            PriceStep::from_f32(100.0),
+        );
+        dp.calculate_poc();
+        dp.set_poc_status(NPoc::Filled {
+            at: 1_726_214_400_000,
+        });
+
+        let encoded = encode_footprint_datapoints(&[(1_726_210_800_000, dp)]);
+        let raw = lz4_flex::decompress_size_prepended(&encoded).unwrap();
+
+        for prefix_len in 0..raw.len() {
+            let truncated = lz4_flex::compress_prepend_size(&raw[..prefix_len]);
+            assert!(
+                decode_footprint_datapoints(&truncated).is_err(),
+                "prefix_len={prefix_len} of {} must fail cleanly",
+                raw.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_decode_footprint_v1_backward_compat_and_v2_precision() {
+        // Construct legacy v1 payload: 1 BuySell candle + 1 Total candle (-1.0 sentinel)
+        let mut raw_v1 = Vec::new();
+        raw_v1.extend_from_slice(FOOTPRINT_CACHE_MAGIC);
+        raw_v1.extend_from_slice(&1u16.to_le_bytes());
+        raw_v1.extend_from_slice(&2u32.to_le_bytes());
+
+        // Candle 1: BuySell(12.5, 7.5)
+        raw_v1.extend_from_slice(&1000u64.to_le_bytes());
+        raw_v1.extend_from_slice(&1000u64.to_le_bytes());
+        raw_v1.extend_from_slice(&100i64.to_le_bytes());
+        raw_v1.extend_from_slice(&110i64.to_le_bytes());
+        raw_v1.extend_from_slice(&90i64.to_le_bytes());
+        raw_v1.extend_from_slice(&105i64.to_le_bytes());
+        raw_v1.extend_from_slice(&12.5f32.to_le_bytes());
+        raw_v1.extend_from_slice(&7.5f32.to_le_bytes());
+        raw_v1.push(0); // trades_fetched = false
+        raw_v1.extend_from_slice(&0u64.to_le_bytes());
+        raw_v1.extend_from_slice(&0u64.to_le_bytes());
+        raw_v1.push(0); // has_poc = false
+        raw_v1.extend_from_slice(&0u32.to_le_bytes()); // 0 clusters
+
+        // Candle 2: legacy Total(-1.0, 42.0)
+        raw_v1.extend_from_slice(&2000u64.to_le_bytes());
+        raw_v1.extend_from_slice(&2000u64.to_le_bytes());
+        raw_v1.extend_from_slice(&100i64.to_le_bytes());
+        raw_v1.extend_from_slice(&110i64.to_le_bytes());
+        raw_v1.extend_from_slice(&90i64.to_le_bytes());
+        raw_v1.extend_from_slice(&105i64.to_le_bytes());
+        raw_v1.extend_from_slice(&(-1.0f32).to_le_bytes());
+        raw_v1.extend_from_slice(&42.0f32.to_le_bytes());
+        raw_v1.push(0);
+        raw_v1.extend_from_slice(&0u64.to_le_bytes());
+        raw_v1.extend_from_slice(&0u64.to_le_bytes());
+        raw_v1.push(0);
+        raw_v1.extend_from_slice(&0u32.to_le_bytes());
+
+        let v1_compressed = lz4_flex::compress_prepend_size(&raw_v1);
+        let decoded_v1 = decode_footprint_datapoints(&v1_compressed).expect("v1 decode must work");
+        assert_eq!(
+            decoded_v1[0].1.kline.volume,
+            exchange::VolumeSplit::BuySell {
+                buy: 12.5,
+                sell: 7.5
+            }
+        );
+        assert_eq!(
+            decoded_v1[1].1.kline.volume,
+            exchange::VolumeSplit::Total(42.0)
+        );
+
+        // v2 round-trip preserves exact f64 beyond f32 precision
+        let precise_buy = 1e10 + 0.123456;
+        let dp_v2 = KlineDataPoint {
+            kline: Kline {
+                time: 3000,
+                open: Price::from_f32(100.0),
+                high: Price::from_f32(101.0),
+                low: Price::from_f32(99.0),
+                close: Price::from_f32(100.5),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: precise_buy,
+                    sell: 500.0,
+                },
+            },
+            footprint: KlineTrades::new(),
+            trades_fetched: false,
+        };
+        let encoded_v2 = encode_footprint_datapoints(&[(3000, dp_v2)]);
+        let decoded_v2 = decode_footprint_datapoints(&encoded_v2).expect("v2 decode must work");
+        assert_eq!(
+            decoded_v2[0].1.kline.volume,
+            exchange::VolumeSplit::BuySell {
+                buy: precise_buy,
+                sell: 500.0
+            }
+        );
     }
 }

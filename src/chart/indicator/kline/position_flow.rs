@@ -18,7 +18,7 @@ use data::chart::{
 };
 use data::util::format_with_commas;
 use exchange::fetcher::FetchRange;
-use exchange::{Kline, Trade};
+use exchange::{Kline, Trade, VolumeSplit};
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -45,7 +45,7 @@ pub struct PositionFlowIndicator {
     cache: Caches,
     pub data: BTreeMap<u64, PositionFlowPoint>,
     raw_oi: BTreeMap<u64, f32>,
-    cached_candles: Vec<(u64, f32, f32, f32, f32)>,
+    cached_candles: Vec<(u64, f32, f32, VolumeSplit)>,
     pub colors: PositionFlowColors,
 }
 
@@ -169,7 +169,7 @@ impl PositionFlowIndicator {
             return;
         }
 
-        for (i, &(time, open, close, buy, sell)) in self.cached_candles.iter().enumerate() {
+        for (i, &(time, open, close, vol)) in self.cached_candles.iter().enumerate() {
             let delta_p = if i > 0 {
                 close - self.cached_candles[i - 1].2
             } else {
@@ -189,8 +189,9 @@ impl PositionFlowIndicator {
                 None
             };
 
+            let (buy, sell) = vol.buy_sell_f32().unwrap_or((0.0, 0.0));
             let (regime, doi) = Self::classify_candle(delta_p, delta_oi, buy, sell);
-            let total_vol = Kline::total_volume((buy, sell));
+            let total_vol = vol.total_f32();
 
             self.data.insert(
                 time,
@@ -279,8 +280,7 @@ impl KlineIndicatorImpl for PositionFlowIndicator {
                         *t,
                         dp.kline.open.to_f32(),
                         dp.kline.close.to_f32(),
-                        dp.kline.volume_f32().0,
-                        dp.kline.volume_f32().1,
+                        dp.kline.volume,
                     )
                 })
                 .collect(),
@@ -293,8 +293,7 @@ impl KlineIndicatorImpl for PositionFlowIndicator {
                         idx as u64,
                         dp.kline.open.to_f32(),
                         dp.kline.close.to_f32(),
-                        dp.kline.volume_f32().0,
-                        dp.kline.volume_f32().1,
+                        dp.kline.volume,
                     )
                 })
                 .collect(),
@@ -395,8 +394,24 @@ mod tests {
     fn test_position_flow_on_open_interest_recomputation() {
         let mut pf = PositionFlowIndicator::new();
         pf.cached_candles = vec![
-            (1000, 100.0, 105.0, 10.0, 5.0),
-            (2000, 105.0, 110.0, 15.0, 5.0),
+            (
+                1000,
+                100.0,
+                105.0,
+                VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 5.0,
+                },
+            ),
+            (
+                2000,
+                105.0,
+                110.0,
+                VolumeSplit::BuySell {
+                    buy: 15.0,
+                    sell: 5.0,
+                },
+            ),
         ];
         pf.compute_points();
 

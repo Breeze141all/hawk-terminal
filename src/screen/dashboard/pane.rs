@@ -214,6 +214,7 @@ pub struct State {
     pub settings_category: modal::pane::settings::SettingsCategory,
     pub indicator_search_query: String,
     pub layout_id: Option<uuid::Uuid>,
+    pub pending_tick: bool,
 }
 
 impl State {
@@ -526,6 +527,7 @@ impl State {
         tickers: Vec<TickerInfo>,
         kind: ContentKind,
     ) -> Vec<StreamKind> {
+        self.pending_tick = true;
         if !(self.content.kind() == kind) {
             self.settings.selected_basis = None;
             self.settings.tick_multiply = None;
@@ -1039,7 +1041,33 @@ impl State {
         focus_widget_id.map(Effect::FocusWidget)
     }
 
+    pub fn mark_dirty(&mut self) {
+        self.pending_tick = true;
+    }
+
+    pub fn needs_tick(&self) -> bool {
+        if self
+            .streams
+            .waiting_to_resolve()
+            .is_some_and(|s| !s.is_empty())
+        {
+            return true;
+        }
+        if !self.content.initialized() {
+            return true;
+        }
+        if let Content::Kline { chart: Some(c), .. } = &self.content
+            && let Some(rep) = &c.replay
+            && rep.active
+            && rep.is_playing
+        {
+            return true;
+        }
+        self.pending_tick || !self.notifications.is_empty()
+    }
+
     pub fn invalidate(&mut self, now: Instant) -> Option<Action> {
+        self.pending_tick = false;
         match &mut self.content {
             Content::Heatmap { chart, .. } => chart
                 .as_mut()
@@ -1180,6 +1208,7 @@ impl Default for State {
             settings_category: modal::pane::settings::SettingsCategory::default(),
             indicator_search_query: String::new(),
             layout_id: None,
+            pending_tick: true,
         }
     }
 }

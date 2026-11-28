@@ -63,13 +63,8 @@ pub fn server_time_ms(exchange: Option<Exchange>) -> u64 {
 pub fn today_midnight_ms(exchange: Option<Exchange>) -> u64 {
     let server_now = server_time_ms(exchange);
     chrono::DateTime::from_timestamp_millis(server_now as i64)
-        .map(|dt| {
-            dt.date_naive()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc()
-                .timestamp_millis() as u64
-        })
+        .and_then(|dt| dt.date_naive().and_hms_opt(0, 0, 0))
+        .map(|naive| naive.and_utc().timestamp_millis() as u64)
         .unwrap_or_else(|| (server_now / 86_400_000) * 86_400_000)
 }
 

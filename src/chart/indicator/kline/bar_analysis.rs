@@ -65,19 +65,17 @@ impl BarAnalysisIndicator {
         match source {
             PlotData::TimeBased(timeseries) => {
                 for (timestamp, dp) in &timeseries.datapoints {
-                    let summary =
-                        FootprintSummary::from_trades(&dp.footprint).unwrap_or_else(|| {
-                            FootprintSummary::new(dp.kline.volume_f32().0, dp.kline.volume_f32().1)
-                        });
+                    let (buy, sell) = dp.kline.volume.buy_sell_f32().unwrap_or((0.0, 0.0));
+                    let summary = FootprintSummary::from_trades(&dp.footprint)
+                        .unwrap_or_else(|| FootprintSummary::new(buy, sell));
                     self.data.insert(*timestamp, summary);
                 }
             }
             PlotData::TickBased(tickseries) => {
                 for (idx, dp) in tickseries.datapoints.iter().enumerate() {
-                    let summary =
-                        FootprintSummary::from_trades(&dp.footprint).unwrap_or_else(|| {
-                            FootprintSummary::new(dp.kline.volume_f32().0, dp.kline.volume_f32().1)
-                        });
+                    let (buy, sell) = dp.kline.volume.buy_sell_f32().unwrap_or((0.0, 0.0));
+                    let summary = FootprintSummary::from_trades(&dp.footprint)
+                        .unwrap_or_else(|| FootprintSummary::new(buy, sell));
                     self.data.insert(idx as u64, summary);
                 }
             }
@@ -119,7 +117,8 @@ impl super::KlineIndicatorImpl for BarAnalysisIndicator {
 
     fn on_insert_klines(&mut self, klines: &[Kline]) {
         for kline in klines {
-            let summary = FootprintSummary::new(kline.volume_f32().0, kline.volume_f32().1);
+            let (buy, sell) = kline.volume.buy_sell_f32().unwrap_or((0.0, 0.0));
+            let summary = FootprintSummary::new(buy, sell);
             self.data.insert(kline.time, summary);
         }
         self.clear_all_caches();
@@ -148,13 +147,9 @@ impl super::KlineIndicatorImpl for BarAnalysisIndicator {
                                 self.data.insert(ts, summary);
                             }
                             None => {
-                                self.data.insert(
-                                    ts,
-                                    FootprintSummary::new(
-                                        dp.kline.volume_f32().0,
-                                        dp.kline.volume_f32().1,
-                                    ),
-                                );
+                                let (buy, sell) =
+                                    dp.kline.volume.buy_sell_f32().unwrap_or((0.0, 0.0));
+                                self.data.insert(ts, FootprintSummary::new(buy, sell));
                             }
                         }
                     } else {
@@ -173,13 +168,10 @@ impl super::KlineIndicatorImpl for BarAnalysisIndicator {
                                 self.data.insert(idx as u64, summary);
                             }
                             None => {
-                                self.data.insert(
-                                    idx as u64,
-                                    FootprintSummary::new(
-                                        dp.kline.volume_f32().0,
-                                        dp.kline.volume_f32().1,
-                                    ),
-                                );
+                                let (buy, sell) =
+                                    dp.kline.volume.buy_sell_f32().unwrap_or((0.0, 0.0));
+                                self.data
+                                    .insert(idx as u64, FootprintSummary::new(buy, sell));
                             }
                         }
                     }
@@ -464,7 +456,10 @@ mod tests {
             high: Price::from_f32(110.0),
             low: Price::from_f32(90.0),
             close: Price::from_f32(105.0),
-            volume: (60.0, 40.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 60.0,
+                sell: 40.0,
+            },
         };
         indicator.on_insert_klines(&[kline]);
         assert_eq!(indicator.data.len(), 1);

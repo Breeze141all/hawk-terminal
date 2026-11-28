@@ -27,9 +27,9 @@ use std::{
 use tokio::sync::Mutex;
 
 use crate::trades::cache::{
-    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, load_intraday_trades_from_cache,
-    load_raw_trades_from_cache, save_intraday_trades_to_cache, save_raw_trades_to_cache,
-    slice_cached_trades,
+    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, load_intraday_trades_from_cache_async,
+    load_raw_trades_from_cache_async, save_intraday_trades_to_cache_async,
+    save_raw_trades_to_cache_async, slice_cached_trades,
 };
 
 const API_DOMAIN: &str = "https://api.hyperliquid.xyz";
@@ -582,7 +582,9 @@ pub fn depth_tick_from_cfg(price: f32, cfg: DepthFeedConfig) -> f32 {
         }
     }
 
-    let n_sig = cfg.n_sig_figs.unwrap();
+    let Some(n_sig) = cfg.n_sig_figs else {
+        return 10_f32.powi(-(SIG_FIG_LIMIT - int_digits).max(0));
+    };
 
     // significant-figures tick rule
     // n < int_digits  -> coarsen integer part: 10^(int_digits - n)
@@ -791,7 +793,7 @@ pub async fn fetch_klines(
                 hl_kline.high,
                 hl_kline.low,
                 hl_kline.close,
-                (Kline::NO_BUY_SELL_SPLIT, volume),
+                crate::VolumeSplit::Total(f64::from(volume)),
                 ticker_info.min_ticksize,
             );
             klines.push(kline);
@@ -955,7 +957,7 @@ async fn handle_kline_payload<S>(
             hl_kline.high,
             hl_kline.low,
             hl_kline.close,
-            (Kline::NO_BUY_SELL_SPLIT, volume),
+            crate::VolumeSplit::Total(f64::from(volume)),
             ticker_info.min_ticksize,
         );
 
@@ -1000,11 +1002,10 @@ pub fn connect_market_stream(
                     None
                 }
             };
-            if price.is_none() {
+            let Some(price) = price else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
-            }
-            let price = price.unwrap();
+            };
 
             log::debug!(
                 "Connecting to Hyperliquid market stream with price {} and multiplier {}",
@@ -1084,7 +1085,8 @@ pub fn connect_market_stream(
                 continue;
             }
 
-            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (frame_tx, mut frame_rx) =
+                tokio::sync::mpsc::channel(crate::adapter::ws::WS_FRAME_CHANNEL_CAPACITY);
             let io_handle = tokio::spawn(crate::adapter::ws::run_ws_connection(
                 reader,
                 writer,
@@ -1110,7 +1112,7 @@ pub fn connect_market_stream(
                                     size_in_quote_ccy,
                                 ).await;
 
-                                let drained = crate::adapter::ws::drain_unbounded_batch(
+                                let drained = crate::adapter::ws::drain_batch(
                                     &mut frame_rx,
                                     crate::adapter::ws::MAX_DRAIN_PER_TICK,
                                 );
@@ -1223,7 +1225,8 @@ pub fn connect_kline_stream(
                 continue;
             }
 
-            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (frame_tx, mut frame_rx) =
+                tokio::sync::mpsc::channel(crate::adapter::ws::WS_FRAME_CHANNEL_CAPACITY);
             let io_handle = tokio::spawn(crate::adapter::ws::run_ws_connection(
                 reader,
                 writer,
@@ -1238,7 +1241,7 @@ pub fn connect_kline_stream(
                     Some(Ok(payload)) => {
                         handle_kline_payload(&payload, &mut output, &streams, size_in_quote_ccy)
                             .await;
-                        let drained = crate::adapter::ws::drain_unbounded_batch(
+                        let drained = crate::adapter::ws::drain_batch(
                             &mut frame_rx,
                             crate::adapter::ws::MAX_DRAIN_PER_TICK,
                         );
@@ -1407,7 +1410,8 @@ pub async fn get_hist_trades(
     base_path: PathBuf,
 ) -> Result<Vec<Trade>, AdapterError> {
     if USE_BINARY_CACHE
-        && let Some(trades) = load_raw_trades_from_cache(&base_path, &ticker_info, date)
+        && let Some(trades) =
+            load_raw_trades_from_cache_async(base_path.clone(), ticker_info, date).await
     {
         log::info!(
             "Using binary cached Hyperliquid trades for {date} ({} trades)",
@@ -1431,10 +1435,12 @@ async fn fetch_trades_from_intraday_cache_or_rest(
     day_end_fallback: u64,
 ) -> Result<(Vec<Trade>, u64), AdapterError> {
     let cached =
-        load_intraday_trades_from_cache(data_path, &ticker_info, target_date).unwrap_or_default();
-    if !cached.is_empty() {
-        let t_first = cached.first().unwrap().time;
-        let t_last = cached.last().unwrap().time;
+        load_intraday_trades_from_cache_async(data_path.to_path_buf(), ticker_info, target_date)
+            .await
+            .unwrap_or_default();
+    if let (Some(first_trade), Some(last_trade)) = (cached.first(), cached.last()) {
+        let t_first = first_trade.time;
+        let t_last = last_trade.time;
 
         if from_time < t_first {
             let new_trades = fetch_intraday_trades(ticker_info, from_time).await?;
@@ -1443,12 +1449,13 @@ async fn fetch_trades_from_intraday_cache_or_rest(
                     .last()
                     .map(|t| t.time.saturating_add(1))
                     .unwrap_or(t_first);
-                let _ = save_intraday_trades_to_cache(
-                    data_path,
-                    &ticker_info,
+                let _ = save_intraday_trades_to_cache_async(
+                    data_path.to_path_buf(),
+                    ticker_info,
                     target_date,
-                    &new_trades,
-                );
+                    new_trades.clone(),
+                )
+                .await;
                 return Ok((new_trades, next_from));
             } else {
                 return Ok(slice_cached_trades(&cached, 0, INTRADAY_MAX_GAP_MS, 1000));
@@ -1467,12 +1474,13 @@ async fn fetch_trades_from_intraday_cache_or_rest(
                         .last()
                         .map(|t| t.time.saturating_add(1))
                         .unwrap_or_else(|| cached[start_idx].time);
-                    let _ = save_intraday_trades_to_cache(
-                        data_path,
-                        &ticker_info,
+                    let _ = save_intraday_trades_to_cache_async(
+                        data_path.to_path_buf(),
+                        ticker_info,
                         target_date,
-                        &new_trades,
-                    );
+                        new_trades.clone(),
+                    )
+                    .await;
                     return Ok((new_trades, next_from));
                 }
             }
@@ -1493,7 +1501,13 @@ async fn fetch_trades_from_intraday_cache_or_rest(
         .unwrap_or(day_end_fallback);
 
     if !new_trades.is_empty() {
-        let _ = save_intraday_trades_to_cache(data_path, &ticker_info, target_date, &new_trades);
+        let _ = save_intraday_trades_to_cache_async(
+            data_path.to_path_buf(),
+            ticker_info,
+            target_date,
+            new_trades.clone(),
+        )
+        .await;
     }
     Ok((new_trades, next_from))
 }
@@ -1504,9 +1518,12 @@ pub async fn fetch_trades(
     data_path: PathBuf,
 ) -> Result<(Vec<Trade>, u64), AdapterError> {
     let today_date = chrono::Utc::now().date_naive();
-    let today_midnight = today_date.and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let today_midnight_ms = today_date
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| dt.and_utc().timestamp_millis())
+        .unwrap_or(0);
 
-    if from_time as i64 >= today_midnight.timestamp_millis() {
+    if from_time as i64 >= today_midnight_ms {
         return fetch_trades_from_intraday_cache_or_rest(
             ticker_info,
             from_time,
@@ -1525,16 +1542,16 @@ pub async fn fetch_trades(
         .succ_opt()
         .unwrap_or(from_date)
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis() as u64;
+        .map(|dt| dt.and_utc().timestamp_millis() as u64)
+        .unwrap_or(from_time.saturating_add(86_400_000));
 
     let now_ms = chrono::Utc::now().timestamp_millis() as u64;
     let is_recent = from_time >= now_ms.saturating_sub(48 * 3600 * 1000);
 
     // Check if recent past day is already completely cached in intraday cache
     if is_recent
-        && let Some(cached) = load_intraday_trades_from_cache(&data_path, &ticker_info, from_date)
+        && let Some(cached) =
+            load_intraday_trades_from_cache_async(data_path.clone(), ticker_info, from_date).await
         && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
     {
         let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
@@ -1543,7 +1560,13 @@ pub async fn fetch_trades(
             && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
             && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
         if is_full {
-            let _ = save_raw_trades_to_cache(&data_path, &ticker_info, from_date, &cached);
+            let _ = save_raw_trades_to_cache_async(
+                data_path.clone(),
+                ticker_info,
+                from_date,
+                cached.clone(),
+            )
+            .await;
             return Ok((cached, next_day_start));
         }
     }

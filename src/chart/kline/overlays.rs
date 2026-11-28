@@ -99,19 +99,28 @@ pub(super) fn draw_crosshair_tooltip(
     }
 }
 
+pub(super) struct LiqHeatmapRenderStyle {
+    pub current_price: f32,
+    pub show_bands: bool,
+    pub show_histogram: bool,
+    pub is_dark: bool,
+}
+
 pub(super) fn draw_liquidation_heatmap(
     heatmap: &LiquidationHeatmap,
     frame: &mut canvas::Frame,
     region: &Rectangle,
     price_to_y: impl Fn(Price) -> f32,
     interval_to_x: impl Fn(u64) -> f32,
-    _earliest: u64,
     latest: u64,
-    current_price: f32,
-    show_bands: bool,
-    show_histogram: bool,
-    is_dark: bool,
+    style: LiqHeatmapRenderStyle,
 ) {
+    let LiqHeatmapRenderStyle {
+        current_price,
+        show_bands,
+        show_histogram,
+        is_dark,
+    } = style;
     if !show_bands && !show_histogram {
         return;
     }
@@ -218,7 +227,7 @@ pub(super) fn draw_vwap_overlay(
                 let tp = (dp.kline.high.to_f32() + dp.kline.low.to_f32() + dp.kline.close.to_f32())
                     as f64
                     / 3.0;
-                let vol = (dp.kline.volume_f32().0 + dp.kline.volume_f32().1) as f64;
+                let vol = dp.kline.volume.total();
                 candles.push((*time as i64, tp, vol));
             }
         }
@@ -229,7 +238,7 @@ pub(super) fn draw_vwap_overlay(
                 let tp = (dp.kline.high.to_f32() + dp.kline.low.to_f32() + dp.kline.close.to_f32())
                     as f64
                     / 3.0;
-                let vol = (dp.kline.volume_f32().0 + dp.kline.volume_f32().1) as f64;
+                let vol = dp.kline.volume.total();
                 candles.push((dp.kline.time as i64, tp, vol));
             }
         }
@@ -440,7 +449,7 @@ pub(super) fn draw_rolling_vwap_overlay(
                         + dp.kline.low.to_f32()
                         + dp.kline.close.to_f32()) as f64
                         / 3.0;
-                    let vol = (dp.kline.volume_f32().0 + dp.kline.volume_f32().1) as f64;
+                    let vol = dp.kline.volume.total();
                     candles.push((*time as i64, tp, vol));
                 }
             }
@@ -454,7 +463,7 @@ pub(super) fn draw_rolling_vwap_overlay(
                         + dp.kline.low.to_f32()
                         + dp.kline.close.to_f32()) as f64
                         / 3.0;
-                    let vol = (dp.kline.volume_f32().0 + dp.kline.volume_f32().1) as f64;
+                    let vol = dp.kline.volume.total();
                     candles.push((dp.kline.time as i64, tp, vol));
                 }
             }

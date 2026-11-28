@@ -99,7 +99,7 @@ impl std::fmt::Display for ImportExchangeKind {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct ImportCredentials {
     pub exchange: ImportExchangeKind,
     pub key_or_address: String,
@@ -107,6 +107,15 @@ pub struct ImportCredentials {
     pub passphrase: String,
     pub symbol: Option<String>,
     pub limit: Option<usize>,
+}
+
+impl Drop for ImportCredentials {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key_or_address.zeroize();
+        self.api_secret.zeroize();
+        self.passphrase.zeroize();
+    }
 }
 
 /// Manual impl so API keys, secrets and passphrases never end up in logs via `{:?}`.
@@ -229,8 +238,10 @@ pub fn reconstruct_trades_fifo(exchange_name: &str, mut fills: Vec<RawFill>) -> 
         let mut matched_entry_fees = 0.0;
         let mut earliest_open_ts = fill.timestamp;
 
-        while remaining_to_close > 1e-9 && !lots.is_empty() {
-            let front = lots.front_mut().unwrap();
+        while remaining_to_close > 1e-9 {
+            let Some(front) = lots.front_mut() else {
+                break;
+            };
             let take_size = remaining_to_close.min(front.size);
 
             if earliest_open_ts == fill.timestamp || front.timestamp < earliest_open_ts {
@@ -955,5 +966,23 @@ mod tests {
         assert_eq!(skipped, 1);
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0].ticker, "ETHUSDT");
+    }
+
+    #[test]
+    fn test_import_credentials_debug_redacted_and_drop_clean() {
+        let creds = ImportCredentials {
+            exchange: ImportExchangeKind::BinanceFutures,
+            key_or_address: "api-key-12345".to_string(),
+            api_secret: "super-secret-xyz".to_string(),
+            passphrase: "passphrase-999".to_string(),
+            symbol: Some("BTCUSDT".to_string()),
+            limit: Some(50),
+        };
+        let dbg = format!("{creds:?}");
+        assert!(!dbg.contains("api-key-12345"));
+        assert!(!dbg.contains("super-secret-xyz"));
+        assert!(!dbg.contains("passphrase-999"));
+        assert!(dbg.contains("<redacted>"));
+        drop(creds);
     }
 }

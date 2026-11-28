@@ -44,6 +44,7 @@ enum AppScreen {
 fn main() {
     logger::setup(cfg!(debug_assertions)).expect("Failed to initialize logger");
     let _ = data::chart::kline::indicators::loader::initialize_indicator_catalog();
+    updater::cleanup_stale_updates();
 
     let _ = iced::daemon(HawkTerminal::new, HawkTerminal::update, HawkTerminal::view)
         .settings(iced::Settings {
@@ -971,6 +972,7 @@ impl HawkTerminal {
                                 download_url: String::new(),
                                 direct_site_url: None,
                                 sha256: None,
+                                signature: None,
                             },
                         };
                         self.updater_status = updater::UpdateStatus::ReadyToInstall {
@@ -992,7 +994,13 @@ impl HawkTerminal {
                 return Task::none();
             }
             Message::InstallUpdateAndRestart(path) => {
-                if let Err(e) = updater::execute_installer_and_exit(&path) {
+                let expected_sha256 = match &self.updater_status {
+                    updater::UpdateStatus::ReadyToInstall { release, .. } => {
+                        release.sha256.clone().unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                if let Err(e) = updater::execute_installer_and_exit(&path, &expected_sha256) {
                     self.notifications
                         .push(Toast::error(format!("Помилка запуску інсталятора: {e}")));
                     self.updater_status = updater::UpdateStatus::Error(e);
@@ -1265,7 +1273,15 @@ impl HawkTerminal {
             .liquidation_subscriptions()
             .map(|(ticker_info, event)| Message::Liquidation(ticker_info, event));
 
-        let tick = iced::time::every(std::time::Duration::from_millis(50)).map(Message::Tick);
+        let needs_tick = matches!(self.screen, AppScreen::Splash { .. })
+            || !self.notifications.toasts().is_empty()
+            || self.active_dashboard().needs_tick(self.main_window.id);
+
+        let tick = if needs_tick {
+            iced::time::every(std::time::Duration::from_millis(50)).map(Message::Tick)
+        } else {
+            Subscription::none()
+        };
 
         let hotkeys = keyboard::listen().filter_map(|event| {
             let keyboard::Event::KeyPressed {
@@ -1545,22 +1561,23 @@ impl HawkTerminal {
 
         match menu {
             sidebar::Menu::Settings => {
-                let settings_modal = modal::global_settings_modal_view(
-                    self.global_settings_category,
-                    self.timezone,
-                    sidebar_pos,
-                    self.journal_mode,
-                    self.volume_size_unit,
-                    &self.theme,
-                    self.theme_editor.custom_theme.as_ref(),
-                    self.ui_scale_factor,
-                    #[cfg(feature = "volume-search")]
-                    self.sidebar.state.show_volume_search,
-                    self.sidebar.cache_enabled(),
-                    self.sidebar.is_metadata_loading(),
-                    self.sidebar.last_metadata_update(),
-                    &self.updater_status,
-                );
+                let settings_modal =
+                    modal::global_settings_modal_view(modal::GlobalSettingsViewState {
+                        selected_category: self.global_settings_category,
+                        timezone: self.timezone,
+                        sidebar_pos,
+                        journal_mode: self.journal_mode,
+                        volume_size_unit: self.volume_size_unit,
+                        theme: &self.theme,
+                        custom_theme: self.theme_editor.custom_theme.as_ref(),
+                        ui_scale_factor: self.ui_scale_factor,
+                        #[cfg(feature = "volume-search")]
+                        show_volume_search: self.sidebar.state.show_volume_search,
+                        cache_market_metadata: self.sidebar.cache_enabled(),
+                        is_metadata_loading: self.sidebar.is_metadata_loading(),
+                        last_metadata_update: self.sidebar.last_metadata_update(),
+                        updater_status: &self.updater_status,
+                    });
 
                 let (align_x, padding) = match sidebar_pos {
                     sidebar::Position::Left => (
@@ -1795,20 +1812,20 @@ impl HawkTerminal {
 
         let audio_cfg = data::AudioStream::from(&self.audio_stream);
 
-        let state = data::State::from_parts(
-            layouts,
-            self.theme.clone(),
-            self.theme_editor.custom_theme.clone().map(data::Theme),
-            main_window_spec,
-            self.timezone,
-            self.sidebar.state.clone(),
-            self.ui_scale_factor,
+        let state = data::State::from_parts(data::config::state::StateParts {
+            layout_manager: layouts,
+            selected_theme: self.theme.clone(),
+            custom_theme: self.theme_editor.custom_theme.clone().map(data::Theme),
+            main_window: main_window_spec,
+            timezone: self.timezone,
+            sidebar: self.sidebar.state.clone(),
+            scale_factor: self.ui_scale_factor,
             audio_cfg,
-            self.volume_size_unit,
-            self.journal_mode,
-            data::chart::kline::user_default_kline_config(),
-            self.sidebar.cache_enabled(),
-        );
+            volume_size_unit: self.volume_size_unit,
+            journal_mode: self.journal_mode,
+            default_kline_config: data::chart::kline::user_default_kline_config(),
+            cache_market_metadata: self.sidebar.cache_enabled(),
+        });
 
         // Persist alerts to alerts.json
         data::AlertStore::save();
