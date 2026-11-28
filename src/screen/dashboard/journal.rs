@@ -2873,7 +2873,7 @@ mod tests {
         assert!(!journal.show_add_form);
 
         let drawing_id = Uuid::new_v4();
-        let autofill = PositionAutofill::with_outcome(
+        let autofill = PositionAutofill::new(
             "BTCUSDT".to_string(),
             "Binance".to_string(),
             TradeSide::Long,
@@ -2881,11 +2881,8 @@ mod tests {
             64000.0,
             68000.0,
             1700000000000,
-            None,
-            None,
-            false,
-            Some(drawing_id),
-        );
+        )
+        .with_outcome(None, None, false, Some(drawing_id));
 
         journal.autofill_trade(autofill);
 
@@ -2927,7 +2924,7 @@ mod tests {
         journal.last_used_size = Some(2.5);
 
         let drawing_id = Uuid::new_v4();
-        let autofill = PositionAutofill::with_outcome(
+        let autofill = PositionAutofill::new(
             "ETHUSDT".to_string(),
             "Binance".to_string(),
             TradeSide::Short,
@@ -2935,11 +2932,8 @@ mod tests {
             3100.0,
             2700.0,
             1700000000000,
-            Some(1700010000000),
-            Some(2700.0),
-            true,
-            Some(drawing_id),
-        );
+        )
+        .with_outcome(Some(1700010000000), Some(2700.0), true, Some(drawing_id));
 
         journal.autofill_trade(autofill);
 

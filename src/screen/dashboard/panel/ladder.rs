@@ -287,36 +287,44 @@ impl canvas::Program<Message> for Ladder {
                         DomRow::Ask { price, qty } => {
                             self.draw_row(
                                 frame,
-                                visible_row.y,
-                                price,
-                                qty,
-                                false,
-                                ask_color,
-                                text_color,
-                                maxima.vis_max_order_qty,
-                                visible_row.buy_t,
-                                visible_row.sell_t,
-                                maxima.vis_max_trade_qty,
-                                bid_color,
-                                ask_color,
+                                &LadderRowData {
+                                    y: visible_row.y,
+                                    price,
+                                    order_qty: qty,
+                                    is_bid: false,
+                                    side_color: ask_color,
+                                    text_color,
+                                    trade_buy_qty: visible_row.buy_t,
+                                    trade_sell_qty: visible_row.sell_t,
+                                },
+                                &LadderRowLimits {
+                                    max_order_qty: maxima.vis_max_order_qty,
+                                    max_trade_qty: maxima.vis_max_trade_qty,
+                                    trade_buy_color: bid_color,
+                                    trade_sell_color: ask_color,
+                                },
                                 &cols,
                             );
                         }
                         DomRow::Bid { price, qty } => {
                             self.draw_row(
                                 frame,
-                                visible_row.y,
-                                price,
-                                qty,
-                                true,
-                                bid_color,
-                                text_color,
-                                maxima.vis_max_order_qty,
-                                visible_row.buy_t,
-                                visible_row.sell_t,
-                                maxima.vis_max_trade_qty,
-                                bid_color,
-                                ask_color,
+                                &LadderRowData {
+                                    y: visible_row.y,
+                                    price,
+                                    order_qty: qty,
+                                    is_bid: true,
+                                    side_color: bid_color,
+                                    text_color,
+                                    trade_buy_qty: visible_row.buy_t,
+                                    trade_sell_qty: visible_row.sell_t,
+                                },
+                                &LadderRowLimits {
+                                    max_order_qty: maxima.vis_max_order_qty,
+                                    max_trade_qty: maxima.vis_max_trade_qty,
+                                    trade_buy_color: bid_color,
+                                    trade_sell_color: ask_color,
+                                },
                                 &cols,
                             );
                         }
@@ -466,6 +474,24 @@ struct ColumnRanges {
     ask_order: (f32, f32),
 }
 
+struct LadderRowData {
+    y: f32,
+    price: Price,
+    order_qty: f32,
+    is_bid: bool,
+    side_color: iced::Color,
+    text_color: iced::Color,
+    trade_buy_qty: f32,
+    trade_sell_qty: f32,
+}
+
+struct LadderRowLimits {
+    max_order_qty: f32,
+    max_trade_qty: f32,
+    trade_buy_color: iced::Color,
+    trade_sell_color: iced::Color,
+}
+
 struct PriceLayout {
     price_px: f32,
     inside_pad_px: f32,
@@ -560,20 +586,26 @@ impl Ladder {
     fn draw_row(
         &self,
         frame: &mut iced::widget::canvas::Frame,
-        y: f32,
-        price: Price,
-        order_qty: f32,
-        is_bid: bool,
-        side_color: iced::Color,
-        text_color: iced::Color,
-        max_order_qty: f32,
-        trade_buy_qty: f32,
-        trade_sell_qty: f32,
-        max_trade_qty: f32,
-        trade_buy_color: iced::Color,
-        trade_sell_color: iced::Color,
+        row: &LadderRowData,
+        limits: &LadderRowLimits,
         cols: &ColumnRanges,
     ) {
+        let LadderRowData {
+            y,
+            price,
+            order_qty,
+            is_bid,
+            side_color,
+            text_color,
+            trade_buy_qty,
+            trade_sell_qty,
+        } = *row;
+        let LadderRowLimits {
+            max_order_qty,
+            max_trade_qty,
+            trade_buy_color,
+            trade_sell_color,
+        } = *limits;
         if is_bid {
             Self::fill_bar(
                 frame,

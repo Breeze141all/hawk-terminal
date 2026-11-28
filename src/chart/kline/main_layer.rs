@@ -54,12 +54,13 @@ impl KlineChart {
                 &region,
                 price_to_y,
                 interval_to_x,
-                earliest,
                 latest,
-                current_price,
-                self.config.liq_show_bands,
-                self.config.liq_show_histogram,
-                palette.is_dark,
+                LiqHeatmapRenderStyle {
+                    current_price,
+                    show_bands: self.config.liq_show_bands,
+                    show_histogram: self.config.liq_show_histogram,
+                    is_dark: palette.is_dark,
+                },
             );
         }
 
@@ -122,16 +123,18 @@ impl KlineChart {
                         frame,
                         price_to_y,
                         interval_to_x,
-                        candle_width,
-                        chart.cell_width,
-                        chart.cell_height,
                         palette,
                         studies,
-                        earliest,
-                        latest,
-                        *clusters,
-                        content_spacing,
-                        imbalance.is_some(),
+                        NpocRenderCtx {
+                            candle_width,
+                            cell_width: chart.cell_width,
+                            cell_height: chart.cell_height,
+                            visible_earliest: earliest,
+                            visible_latest: latest,
+                            cluster_kind: *clusters,
+                            spacing: content_spacing,
+                            imb_study_on: imbalance.is_some(),
+                        },
                     );
 
                     render_data_source(
@@ -143,15 +146,14 @@ impl KlineChart {
                         |frame, x_position, kline, trades| {
                             let is_replay = self.replay.is_some();
                             let sim_trades;
-                            let effective_trades = if is_replay
-                                && trades.is_empty()
-                                && (kline.volume_f32().0 + kline.volume_f32().1) > 0.0
-                            {
-                                sim_trades = self.get_or_simulate_footprint(kline, chart.tick_size);
-                                &sim_trades
-                            } else {
-                                trades
-                            };
+                            let effective_trades =
+                                if is_replay && trades.is_empty() && !kline.volume.is_zero() {
+                                    sim_trades =
+                                        self.get_or_simulate_footprint(kline, chart.tick_size);
+                                    &sim_trades
+                                } else {
+                                    trades
+                                };
 
                             let cluster_scaling = effective_cluster_qty(
                                 *scaling,
@@ -201,11 +203,13 @@ impl KlineChart {
                                         chart.cell_height,
                                         chart.scaling,
                                         effective_trades,
-                                        *min_volume,
-                                        *min_delta,
-                                        *side,
-                                        *style,
-                                        *color,
+                                        ClusterSearchParams {
+                                            min_volume: *min_volume,
+                                            min_delta: *min_delta,
+                                            side: *side,
+                                            style: *style,
+                                            color: *color,
+                                        },
                                     );
                                 }
                             }
@@ -220,7 +224,7 @@ impl KlineChart {
                             PlotData::TimeBased(ts) => ts
                                 .datapoints
                                 .range(earliest..=latest)
-                                .map(|(_, dp)| dp.kline.volume_f32().0 + dp.kline.volume_f32().1)
+                                .map(|(_, dp)| dp.kline.volume.total_f32())
                                 .fold(0.0_f32, f32::max),
                             PlotData::TickBased(ta) => {
                                 let e = earliest as usize;
@@ -229,9 +233,7 @@ impl KlineChart {
                                     .iter()
                                     .enumerate()
                                     .filter(|(i, _)| *i >= e && *i <= l)
-                                    .map(|(_, dp)| {
-                                        dp.kline.volume_f32().0 + dp.kline.volume_f32().1
-                                    })
+                                    .map(|(_, dp)| dp.kline.volume.total_f32())
                                     .fold(0.0_f32, f32::max)
                             }
                         }
@@ -258,7 +260,7 @@ impl KlineChart {
                             );
 
                             if show_vol && max_vol > 0.0 {
-                                let vol = kline.volume_f32().0 + kline.volume_f32().1;
+                                let vol = kline.volume.total_f32();
                                 let h = (vol / max_vol) * max_vol_h;
                                 let vol_color = if kline.close >= kline.open {
                                     palette.success.base.color.scale_alpha(0.50)
@@ -290,11 +292,13 @@ impl KlineChart {
                                         chart.cell_height,
                                         chart.scaling,
                                         trades,
-                                        *min_volume,
-                                        *min_delta,
-                                        *side,
-                                        *style,
-                                        *color,
+                                        ClusterSearchParams {
+                                            min_volume: *min_volume,
+                                            min_delta: *min_delta,
+                                            side: *side,
+                                            style: *style,
+                                            color: *color,
+                                        },
                                     );
                                 }
                             }

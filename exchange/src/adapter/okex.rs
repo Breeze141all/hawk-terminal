@@ -500,7 +500,7 @@ pub fn connect_kline_stream(
                                             high,
                                             low,
                                             close,
-                                            (-1.0, volume_in_display),
+                                            crate::VolumeSplit::Total(f64::from(volume_in_display)),
                                             ticker_info.min_ticksize,
                                         );
                                         let _ = output
@@ -845,7 +845,7 @@ pub async fn fetch_klines(
             high,
             low,
             close,
-            (-1.0, volume_in_display),
+            crate::VolumeSplit::Total(f64::from(volume_in_display)),
             ticker_info.min_ticksize,
         );
 

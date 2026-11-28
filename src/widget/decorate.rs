@@ -268,19 +268,23 @@ where
     }
 }
 
+pub struct UpdatePass<'a, 'b, Message, Renderer> {
+    pub event: &'a iced::Event,
+    pub layout: advanced::Layout<'a>,
+    pub cursor: advanced::mouse::Cursor,
+    pub renderer: &'a Renderer,
+    pub clipboard: &'a mut dyn advanced::Clipboard,
+    pub shell: &'a mut advanced::Shell<'b, Message>,
+    pub viewport: &'a iced::Rectangle,
+}
+
 pub trait Update<'a, Message, Theme, Renderer, State> {
     fn update(
         &mut self,
         state: &mut State,
         inner: &mut Element<'a, Message, Theme, Renderer>,
         tree: &mut advanced::widget::Tree,
-        event: &iced::Event,
-        layout: advanced::Layout<'_>,
-        cursor: advanced::mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn advanced::Clipboard,
-        shell: &mut advanced::Shell<'_, Message>,
-        viewport: &iced::Rectangle,
+        pass: UpdatePass<'_, '_, Message, Renderer>,
     );
 }
 
@@ -293,16 +297,17 @@ where
         _state: &mut State,
         inner: &mut Element<'a, Message, Theme, Renderer>,
         tree: &mut advanced::widget::Tree,
-        event: &iced::Event,
-        layout: advanced::Layout<'_>,
-        cursor: advanced::mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn advanced::Clipboard,
-        shell: &mut advanced::Shell<'_, Message>,
-        viewport: &iced::Rectangle,
+        pass: UpdatePass<'_, '_, Message, Renderer>,
     ) {
         inner.as_widget_mut().update(
-            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+            tree,
+            pass.event,
+            pass.layout,
+            pass.cursor,
+            pass.renderer,
+            pass.clipboard,
+            pass.shell,
+            pass.viewport,
         );
     }
 }
@@ -313,13 +318,7 @@ where
             &mut State,
             &mut Element<'a, Message, Theme, Renderer>,
             &mut advanced::widget::Tree,
-            &iced::Event,
-            advanced::Layout<'_>,
-            advanced::mouse::Cursor,
-            &Renderer,
-            &mut dyn advanced::Clipboard,
-            &mut advanced::Shell<'_, Message>,
-            &iced::Rectangle,
+            UpdatePass<'_, '_, Message, Renderer>,
         ) + 'a,
 {
     fn update(
@@ -327,17 +326,9 @@ where
         state: &mut State,
         inner: &mut Element<'a, Message, Theme, Renderer>,
         tree: &mut advanced::widget::Tree,
-        event: &iced::Event,
-        layout: advanced::Layout<'_>,
-        cursor: advanced::mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn advanced::Clipboard,
-        shell: &mut advanced::Shell<'_, Message>,
-        viewport: &iced::Rectangle,
+        pass: UpdatePass<'_, '_, Message, Renderer>,
     ) {
-        self(
-            state, inner, tree, event, layout, cursor, renderer, clipboard, shell, viewport,
-        );
+        self(state, inner, tree, pass);
     }
 }
 
@@ -667,13 +658,15 @@ where
             tree.state.downcast_mut(),
             &mut self.inner,
             &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
+            UpdatePass {
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            },
         );
     }
 

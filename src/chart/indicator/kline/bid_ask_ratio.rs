@@ -12,7 +12,7 @@ use crate::chart::{
 
 use data::chart::{PlotData, kline::KlineDataPoint};
 use data::util::format_with_commas;
-use exchange::{Kline, Trade};
+use exchange::{Kline, Trade, VolumeSplit};
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -76,7 +76,8 @@ impl BidAskRatioIndicator {
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
 
-    fn compute_point(buy: f32, sell: f32) -> BidAskRatioPoint {
+    fn compute_point(vol: VolumeSplit) -> BidAskRatioPoint {
+        let (buy, sell) = vol.buy_sell_f32().unwrap_or((0.0, 0.0));
         let b = buy.max(0.0);
         let s = sell.max(0.0);
         let total = b + s;
@@ -132,13 +133,13 @@ impl KlineIndicatorImpl for BidAskRatioIndicator {
         match source {
             PlotData::TimeBased(timeseries) => {
                 for (time, dp) in &timeseries.datapoints {
-                    let pt = Self::compute_point(dp.kline.volume_f32().0, dp.kline.volume_f32().1);
+                    let pt = Self::compute_point(dp.kline.volume);
                     self.data.insert(*time, pt);
                 }
             }
             PlotData::TickBased(tickseries) => {
                 for (idx, dp) in tickseries.datapoints.iter().enumerate() {
-                    let pt = Self::compute_point(dp.kline.volume_f32().0, dp.kline.volume_f32().1);
+                    let pt = Self::compute_point(dp.kline.volume);
                     self.data.insert(idx as u64, pt);
                 }
             }
@@ -148,7 +149,7 @@ impl KlineIndicatorImpl for BidAskRatioIndicator {
 
     fn on_insert_klines(&mut self, klines: &[Kline]) {
         for k in klines {
-            let pt = Self::compute_point(k.volume_f32().0, k.volume_f32().1);
+            let pt = Self::compute_point(k.volume);
             self.data.insert(k.time, pt);
         }
         self.clear_all_caches();
@@ -165,7 +166,7 @@ impl KlineIndicatorImpl for BidAskRatioIndicator {
             PlotData::TickBased(tickseries) => {
                 let start_idx = old_dp_len.saturating_sub(1);
                 for (idx, dp) in tickseries.datapoints.iter().enumerate().skip(start_idx) {
-                    let pt = Self::compute_point(dp.kline.volume_f32().0, dp.kline.volume_f32().1);
+                    let pt = Self::compute_point(dp.kline.volume);
                     self.data.insert(idx as u64, pt);
                 }
             }
@@ -189,30 +190,45 @@ mod tests {
     #[test]
     fn test_bid_ask_ratio_computation() {
         // Balanced: buy == sell
-        let p_balanced = BidAskRatioIndicator::compute_point(50.0, 50.0);
+        let p_balanced = BidAskRatioIndicator::compute_point(VolumeSplit::BuySell {
+            buy: 50.0,
+            sell: 50.0,
+        });
         assert_eq!(p_balanced.ratio, 1.0);
         assert_eq!(p_balanced.buy_pct, 50.0);
         assert_eq!(p_balanced.delta, 0.0);
 
         // Buyer dominated: buy = 80, sell = 20
-        let p_bull = BidAskRatioIndicator::compute_point(80.0, 20.0);
+        let p_bull = BidAskRatioIndicator::compute_point(VolumeSplit::BuySell {
+            buy: 80.0,
+            sell: 20.0,
+        });
         assert_eq!(p_bull.ratio, 4.0);
         assert_eq!(p_bull.buy_pct, 80.0);
         assert_eq!(p_bull.delta, 60.0);
 
         // Seller dominated: buy = 20, sell = 80
-        let p_bear = BidAskRatioIndicator::compute_point(20.0, 80.0);
+        let p_bear = BidAskRatioIndicator::compute_point(VolumeSplit::BuySell {
+            buy: 20.0,
+            sell: 80.0,
+        });
         assert_eq!(p_bear.ratio, 0.25);
         assert_eq!(p_bear.buy_pct, 20.0);
         assert_eq!(p_bear.delta, -60.0);
 
         // Zero volume
-        let p_zero = BidAskRatioIndicator::compute_point(0.0, 0.0);
+        let p_zero = BidAskRatioIndicator::compute_point(VolumeSplit::BuySell {
+            buy: 0.0,
+            sell: 0.0,
+        });
         assert_eq!(p_zero.ratio, 1.0);
         assert_eq!(p_zero.buy_pct, 50.0);
 
         // Zero sell
-        let p_no_sell = BidAskRatioIndicator::compute_point(100.0, 0.0);
+        let p_no_sell = BidAskRatioIndicator::compute_point(VolumeSplit::BuySell {
+            buy: 100.0,
+            sell: 0.0,
+        });
         assert_eq!(p_no_sell.ratio, 10.0);
         assert_eq!(p_no_sell.buy_pct, 100.0);
     }

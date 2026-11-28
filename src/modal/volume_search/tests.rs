@@ -2580,7 +2580,10 @@ fn test_m3_day_download_chaining_and_final_search() {
             high: exchange::util::Price::from_f32(105.0),
             low: exchange::util::Price::from_f32(95.0),
             close: exchange::util::Price::from_f32(102.0),
-            volume: (5000.0, 5000.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 5000.0,
+                sell: 5000.0,
+            },
         },
         footprint: data::chart::kline::KlineTrades::new(),
         trades_fetched: true,
@@ -2645,7 +2648,10 @@ fn test_m3_cancel_search_lifecycle_and_partial_results() {
             high: exchange::util::Price::from_f32(55.0),
             low: exchange::util::Price::from_f32(48.0),
             close: exchange::util::Price::from_f32(52.0),
-            volume: (2500.0, 2500.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 2500.0,
+                sell: 2500.0,
+            },
         },
         footprint: data::chart::kline::KlineTrades::new(),
         trades_fetched: true,

@@ -223,7 +223,7 @@ pub async fn fetch_klines(
             high,
             low,
             close,
-            (volume, volume * 0.5),
+            crate::VolumeSplit::Total(f64::from(volume)),
             ticker_info.min_ticksize,
         );
         klines.push(kline);
@@ -620,7 +620,9 @@ pub fn connect_kline_stream(
                                                         high,
                                                         low,
                                                         close,
-                                                        (volume, volume * 0.5),
+                                                        crate::VolumeSplit::Total(f64::from(
+                                                            volume,
+                                                        )),
                                                         ticker_info.min_ticksize,
                                                     );
 

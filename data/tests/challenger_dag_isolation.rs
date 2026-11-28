@@ -1,5 +1,5 @@
-use exchange::Kline;
 use exchange::util::Price;
+use exchange::{Kline, VolumeSplit};
 use hawk_data::chart::kline::indicators::adapter::kline_to_indicator_frame;
 use hawk_data::chart::kline::indicators::core::IndicatorHost;
 use hawk_data::chart::kline::indicators::instance::IndicatorInstanceStore;
@@ -28,7 +28,10 @@ fn create_kline(
         high: Price::from_f64(high),
         low: Price::from_f64(low),
         close: Price::from_f64(close),
-        volume: (f64::from(vol.0), f64::from(vol.1)),
+        volume: VolumeSplit::BuySell {
+            buy: f64::from(vol.0),
+            sell: f64::from(vol.1),
+        },
     }
 }
 

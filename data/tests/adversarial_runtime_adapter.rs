@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use exchange::Kline;
 use exchange::util::{Price, PriceStep};
+use exchange::{Kline, VolumeSplit};
 use hawk_data::chart::kline::indicators::adapter::{
     datapoint_to_indicator_frame, kline_to_indicator_frame,
 };
@@ -45,7 +45,10 @@ fn create_kline(
         high: Price::from_f64(high),
         low: Price::from_f64(low),
         close: Price::from_f64(close),
-        volume: (f64::from(vol.0), f64::from(vol.1)),
+        volume: VolumeSplit::BuySell {
+            buy: f64::from(vol.0),
+            sell: f64::from(vol.1),
+        },
     }
 }
 

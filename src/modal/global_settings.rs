@@ -49,21 +49,40 @@ impl GlobalSettingsCategory {
     }
 }
 
-pub fn global_settings_modal_view<'a>(
-    selected_category: GlobalSettingsCategory,
-    timezone: UserTimezone,
-    sidebar_pos: sidebar::Position,
-    journal_mode: JournalMode,
-    volume_size_unit: SizeUnit,
-    theme: &'a Theme,
-    custom_theme: Option<&'a iced::Theme>,
-    ui_scale_factor: ScaleFactor,
-    #[cfg(feature = "volume-search")] show_volume_search: bool,
-    cache_market_metadata: bool,
-    is_metadata_loading: bool,
-    last_metadata_update: Option<chrono::DateTime<chrono::Utc>>,
-    updater_status: &'a crate::updater::UpdateStatus,
-) -> Element<'a, Message> {
+pub struct GlobalSettingsViewState<'a> {
+    pub selected_category: GlobalSettingsCategory,
+    pub timezone: UserTimezone,
+    pub sidebar_pos: sidebar::Position,
+    pub journal_mode: JournalMode,
+    pub volume_size_unit: SizeUnit,
+    pub theme: &'a Theme,
+    pub custom_theme: Option<&'a iced::Theme>,
+    pub ui_scale_factor: ScaleFactor,
+    #[cfg(feature = "volume-search")]
+    pub show_volume_search: bool,
+    pub cache_market_metadata: bool,
+    pub is_metadata_loading: bool,
+    pub last_metadata_update: Option<chrono::DateTime<chrono::Utc>>,
+    pub updater_status: &'a crate::updater::UpdateStatus,
+}
+
+pub fn global_settings_modal_view<'a>(state: GlobalSettingsViewState<'a>) -> Element<'a, Message> {
+    let GlobalSettingsViewState {
+        selected_category,
+        timezone,
+        sidebar_pos,
+        journal_mode,
+        volume_size_unit,
+        theme,
+        custom_theme,
+        ui_scale_factor,
+        #[cfg(feature = "volume-search")]
+        show_volume_search,
+        cache_market_metadata,
+        is_metadata_loading,
+        last_metadata_update,
+        updater_status,
+    } = state;
     // Left Sidebar: Category navigation
     let mut sidebar_col = column![
         text("Settings").size(14),

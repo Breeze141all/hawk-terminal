@@ -140,7 +140,16 @@ pub fn search_volume_candles(
             }
         } else {
             // Fallback to kline volumes if footprint empty
-            (candle_buy_vol, candle_sell_vol) = dp.kline.volume_f32();
+            match dp.kline.volume {
+                exchange::VolumeSplit::BuySell { buy, sell } => {
+                    candle_buy_vol = buy as f32;
+                    candle_sell_vol = sell as f32;
+                }
+                exchange::VolumeSplit::Total(t) => {
+                    candle_buy_vol = (t * 0.5) as f32;
+                    candle_sell_vol = (t * 0.5) as f32;
+                }
+            }
             max_vol = candle_buy_vol + candle_sell_vol;
             poc_price = dp.kline.close;
         }
@@ -255,7 +264,7 @@ mod tests {
                 high: Price::from_f32(high),
                 low: Price::from_f32(low),
                 close: Price::from_f32(close),
-                volume: (0.0, 0.0),
+                volume: exchange::VolumeSplit::default(),
             },
             footprint: KlineTrades::new(),
             trades_fetched: true,

@@ -221,34 +221,6 @@ impl PositionAutofill {
         target_price: f64,
         timestamp_open: u64,
     ) -> Self {
-        Self::with_outcome(
-            ticker,
-            exchange,
-            side,
-            entry_price,
-            stop_price,
-            target_price,
-            timestamp_open,
-            None,
-            None,
-            false,
-            None,
-        )
-    }
-
-    pub fn with_outcome(
-        ticker: String,
-        exchange: String,
-        side: TradeSide,
-        entry_price: f64,
-        stop_price: f64,
-        target_price: f64,
-        timestamp_open: u64,
-        timestamp_close: Option<u64>,
-        exit_price: Option<f64>,
-        is_closed: bool,
-        drawing_id: Option<Uuid>,
-    ) -> Self {
         let risk = (entry_price - stop_price).abs();
         let reward = (target_price - entry_price).abs();
         let risk_pct = if entry_price > 0.0 {
@@ -282,12 +254,26 @@ impl PositionAutofill {
             stop_price,
             target_price,
             timestamp_open,
-            timestamp_close,
-            exit_price,
-            is_closed,
-            drawing_id,
+            timestamp_close: None,
+            exit_price: None,
+            is_closed: false,
+            drawing_id: None,
             notes,
         }
+    }
+
+    pub fn with_outcome(
+        mut self,
+        timestamp_close: Option<u64>,
+        exit_price: Option<f64>,
+        is_closed: bool,
+        drawing_id: Option<Uuid>,
+    ) -> Self {
+        self.timestamp_close = timestamp_close;
+        self.exit_price = exit_price;
+        self.is_closed = is_closed;
+        self.drawing_id = drawing_id;
+        self
     }
 }
 

@@ -358,22 +358,36 @@ impl FootprintSummaryLayout {
     }
 }
 
+pub(super) struct NpocRenderCtx {
+    pub candle_width: f32,
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub visible_earliest: u64,
+    pub visible_latest: u64,
+    pub cluster_kind: ClusterKind,
+    pub spacing: ContentGaps,
+    pub imb_study_on: bool,
+}
+
 pub(super) fn draw_all_npocs(
     data_source: &PlotData<KlineDataPoint>,
     frame: &mut canvas::Frame,
     price_to_y: impl Fn(Price) -> f32,
     interval_to_x: impl Fn(u64) -> f32,
-    candle_width: f32,
-    cell_width: f32,
-    cell_height: f32,
     palette: &Extended,
     studies: &[FootprintStudy],
-    visible_earliest: u64,
-    visible_latest: u64,
-    cluster_kind: ClusterKind,
-    spacing: ContentGaps,
-    imb_study_on: bool,
+    ctx: NpocRenderCtx,
 ) {
+    let NpocRenderCtx {
+        candle_width,
+        cell_width,
+        cell_height,
+        visible_earliest,
+        visible_latest,
+        cluster_kind,
+        spacing,
+        imb_study_on,
+    } = ctx;
     let Some(lookback) = studies.iter().find_map(|study| {
         if let FootprintStudy::NPoC { lookback } = study {
             Some(*lookback)
@@ -685,13 +699,15 @@ pub(super) fn draw_clusters(
                                 y,
                                 buy_qty,
                                 sell_qty,
-                                max_cluster_qty,
-                                area.bars_width,
-                                cell_height,
-                                palette.success.base.color,
-                                palette.danger.base.color,
-                                bar_alpha,
-                                true,
+                                super::super::VolumeBarStyle {
+                                    max_qty: max_cluster_qty,
+                                    bar_length: area.bars_width,
+                                    thickness: cell_height,
+                                    buy_color: palette.success.base.color,
+                                    sell_color: palette.danger.base.color,
+                                    alpha: bar_alpha,
+                                    horizontal: true,
+                                },
                             );
                         }
 
@@ -771,14 +787,16 @@ pub(super) fn draw_clusters(
                         price,
                         g.sell_qty as f32,
                         higher_price,
-                        threshold,
-                        color_scale,
-                        ignore_zeros,
-                        cell_height,
                         palette,
-                        buyside_x,
-                        sellside_x,
-                        rect_w,
+                        ImbalanceRenderCfg {
+                            threshold,
+                            color_scale,
+                            ignore_zeros,
+                            cell_height,
+                            buyside_x,
+                            sellside_x,
+                            rect_width: rect_w,
+                        },
                     );
                 }
             };
@@ -924,14 +942,16 @@ pub(super) fn draw_clusters(
                         price,
                         g.sell_qty as f32,
                         higher_price,
-                        threshold,
-                        color_scale,
-                        ignore_zeros,
-                        cell_height,
                         palette,
-                        buyside_x,
-                        sellside_x,
-                        rect_width,
+                        ImbalanceRenderCfg {
+                            threshold,
+                            color_scale,
+                            ignore_zeros,
+                            cell_height,
+                            buyside_x,
+                            sellside_x,
+                            rect_width,
+                        },
                     );
                 }
             };
@@ -1211,6 +1231,14 @@ pub(super) fn draw_clusters(
     }
 }
 
+pub(super) struct ClusterSearchParams {
+    pub min_volume: f32,
+    pub min_delta: f32,
+    pub side: data::chart::kline::ClusterSearchSide,
+    pub style: data::chart::kline::HighlightStyle,
+    pub color: data::chart::kline::HighlightColor,
+}
+
 pub(super) fn draw_cluster_search_highlights(
     frame: &mut canvas::Frame,
     price_to_y: impl Fn(Price) -> f32,
@@ -1219,13 +1247,17 @@ pub(super) fn draw_cluster_search_highlights(
     cell_height: f32,
     scaling: f32,
     footprint: &KlineTrades,
-    min_volume: f32,
-    min_delta: f32,
-    side: data::chart::kline::ClusterSearchSide,
-    style: data::chart::kline::HighlightStyle,
-    color: data::chart::kline::HighlightColor,
+    params: ClusterSearchParams,
 ) {
     use data::chart::kline::{ClusterSearchSide, HighlightStyle};
+
+    let ClusterSearchParams {
+        min_volume,
+        min_delta,
+        side,
+        style,
+        color,
+    } = params;
 
     let rgb = color.to_rgb();
     let base_color = iced::Color::from_rgb(rgb[0], rgb[1], rgb[2]);
@@ -1515,6 +1547,16 @@ pub(super) fn draw_cluster_search_highlights(
     }
 }
 
+pub(super) struct ImbalanceRenderCfg {
+    pub threshold: usize,
+    pub color_scale: Option<usize>,
+    pub ignore_zeros: bool,
+    pub cell_height: f32,
+    pub buyside_x: f32,
+    pub sellside_x: f32,
+    pub rect_width: f32,
+}
+
 pub(super) fn draw_imbalance_markers(
     frame: &mut canvas::Frame,
     price_to_y: &impl Fn(Price) -> f32,
@@ -1522,15 +1564,18 @@ pub(super) fn draw_imbalance_markers(
     price: Price,
     sell_qty: f32,
     higher_price: Price,
-    threshold: usize,
-    color_scale: Option<usize>,
-    ignore_zeros: bool,
-    cell_height: f32,
     palette: &Extended,
-    buyside_x: f32,
-    sellside_x: f32,
-    rect_width: f32,
+    cfg: ImbalanceRenderCfg,
 ) {
+    let ImbalanceRenderCfg {
+        threshold,
+        color_scale,
+        ignore_zeros,
+        cell_height,
+        buyside_x,
+        sellside_x,
+        rect_width,
+    } = cfg;
     if ignore_zeros && sell_qty <= 0.0 {
         return;
     }

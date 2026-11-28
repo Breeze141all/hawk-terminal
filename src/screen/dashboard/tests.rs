@@ -346,7 +346,10 @@ fn test_alert_isolation_between_panes_same_symbol() {
         high: exchange::util::Price::from_f32(64100.0),
         low: exchange::util::Price::from_f32(63900.0),
         close: exchange::util::Price::from_f32(64000.0),
-        volume: (10.0, 10.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 10.0,
+            sell: 10.0,
+        },
     };
     let _ = dashboard.update_latest_klines(&stream, &kline_init, main_window_id);
 
@@ -357,7 +360,10 @@ fn test_alert_isolation_between_panes_same_symbol() {
         high: exchange::util::Price::from_f32(65200.0),
         low: exchange::util::Price::from_f32(64000.0),
         close: exchange::util::Price::from_f32(65100.0),
-        volume: (10.0, 10.0),
+        volume: exchange::VolumeSplit::BuySell {
+            buy: 10.0,
+            sell: 10.0,
+        },
     };
     let _ = dashboard.update_latest_klines(&stream, &kline_trigger, main_window_id);
 

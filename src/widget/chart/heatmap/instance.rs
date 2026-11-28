@@ -95,23 +95,40 @@ pub struct InstanceBuilder {
     pub volume_profile_scale_max_qty: Option<f32>,
 }
 
+pub struct HeatmapBuildCtx<'a> {
+    pub w: &'a ViewWindow,
+    pub base_price: Price,
+    pub step: PriceStep,
+    pub y_anchor: Option<Price>,
+    pub latest_time: u64,
+    pub scroll_ref_bucket: i64,
+    pub palette: &'a HeatmapPalette,
+    pub config: &'a Config,
+    pub market_type: &'a MarketKind,
+    pub profile_kind: Option<&'a ProfileKind>,
+    pub show_volume_strip: bool,
+}
+
 impl InstanceBuilder {
     pub fn build_instances(
         &mut self,
-        w: &ViewWindow,
         trades: &TimeSeries<HeatmapDataPoint>,
         latest_depth: impl IntoIterator<Item = (Price, f32, bool)>,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
-        latest_time: u64,
-        scroll_ref_bucket: i64,
-        palette: &HeatmapPalette,
-        config: &Config,
-        market_type: &MarketKind,
-        profile_kind: Option<&ProfileKind>,
-        show_volume_strip: bool,
+        ctx: HeatmapBuildCtx<'_>,
     ) -> OverlayBuild {
+        let HeatmapBuildCtx {
+            w,
+            base_price,
+            step,
+            y_anchor,
+            latest_time,
+            scroll_ref_bucket,
+            palette,
+            config,
+            market_type,
+            profile_kind,
+            show_volume_strip,
+        } = ctx;
         // Reset denoms each rebuild to avoid stale overlay labels
         self.depth_profile_scale_max_qty = None;
         self.volume_strip_scale_max_qty = None;
@@ -349,16 +366,18 @@ impl InstanceBuilder {
         for (bucket, trade) in visible {
             out.push(CircleInstance::from_trade(
                 trade,
-                bucket,
-                ref_bucket,
-                base_price,
-                step,
-                y_anchor,
-                w,
-                palette,
-                max_qty,
-                config.trade_size_scale,
-                fallback_radius_px,
+                &crate::widget::chart::heatmap::scene::pipeline::CircleTradeCtx {
+                    bucket,
+                    ref_bucket,
+                    base_price,
+                    step,
+                    y_anchor,
+                    window: w,
+                    palette,
+                    max_trade_qty: max_qty,
+                    trade_size_scale: config.trade_size_scale,
+                    fallback_radius_px,
+                },
             ));
         }
 

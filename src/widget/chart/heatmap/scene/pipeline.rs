@@ -5,6 +5,7 @@ use super::HeatmapColumnCpu;
 use super::camera::CameraUniform;
 use super::drain_dropped_scene_ids;
 use super::uniform::ParamsUniform;
+pub use circle::CircleTradeCtx;
 use circle::{CIRCLE_INDICES, CIRCLE_VERTICES, CircleInstance};
 use rectangle::{RECT_INDICES, RECT_VERTICES, RectInstance};
 

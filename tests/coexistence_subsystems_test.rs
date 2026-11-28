@@ -4,7 +4,7 @@ use data::chart::kline::indicators::{
 };
 use data::chart::kline::{KlineDataPoint, KlineTrades};
 use exchange::util::{Price, PriceStep};
-use exchange::{Kline, Trade};
+use exchange::{Kline, Trade, VolumeSplit};
 
 fn make_candle(time: u64, open: f64, high: f64, low: f64, close: f64) -> Kline {
     Kline {
@@ -13,7 +13,10 @@ fn make_candle(time: u64, open: f64, high: f64, low: f64, close: f64) -> Kline {
         high: Price::from_f64(high),
         low: Price::from_f64(low),
         close: Price::from_f64(close),
-        volume: (10.0, 10.0),
+        volume: VolumeSplit::BuySell {
+            buy: 10.0,
+            sell: 10.0,
+        },
     }
 }
 

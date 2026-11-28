@@ -1279,20 +1279,33 @@ fn request_fetch(handler: &mut RequestHandler, range: FetchRange) -> Option<Acti
     }
 }
 
+struct VolumeBarStyle {
+    max_qty: f32,
+    bar_length: f32,
+    thickness: f32,
+    buy_color: iced::Color,
+    sell_color: iced::Color,
+    alpha: f32,
+    horizontal: bool,
+}
+
 fn draw_volume_bar(
     frame: &mut canvas::Frame,
     start_x: f32,
     start_y: f32,
     buy_qty: f32,
     sell_qty: f32,
-    max_qty: f32,
-    bar_length: f32,
-    thickness: f32,
-    buy_color: iced::Color,
-    sell_color: iced::Color,
-    bar_color_alpha: f32,
-    horizontal: bool,
+    style: VolumeBarStyle,
 ) {
+    let VolumeBarStyle {
+        max_qty,
+        bar_length,
+        thickness,
+        buy_color,
+        sell_color,
+        alpha: bar_color_alpha,
+        horizontal,
+    } = style;
     let total_qty = buy_qty + sell_qty;
     if total_qty <= 0.0 || max_qty <= 0.0 {
         return;

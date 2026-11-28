@@ -1558,6 +1558,7 @@ impl Dashboard {
                         }
                         _ => {}
                     }
+                    pane_state.mark_dirty();
                     found_match = true;
                 }
             });
@@ -1675,6 +1676,7 @@ impl Dashboard {
                         }
                         _ => {}
                     }
+                    pane_state.mark_dirty();
                     found_match = true;
                 }
             });
@@ -1748,6 +1750,11 @@ impl Dashboard {
     pub fn park_for_inactive_layout(&mut self, main_window: window::Id) {
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, state)| state.park_for_inactive_layout());
+    }
+
+    pub fn needs_tick(&self, main_window: window::Id) -> bool {
+        self.iter_all_panes(main_window)
+            .any(|(_, _, state)| state.needs_tick())
     }
 
     pub fn tick(&mut self, now: Instant, main_window: window::Id) -> Task<Message> {
@@ -1864,6 +1871,7 @@ impl Dashboard {
                 && panel.wants_liquidations_for(&ticker_info)
             {
                 panel.on_liquidation_event(ticker_info, event.clone());
+                state.mark_dirty();
             }
         }
     }

@@ -58,21 +58,37 @@ fn default_trade_history_lookback_days() -> u32 {
     exchange::fetcher::DEFAULT_TRADE_HISTORY_LOOKBACK_DAYS
 }
 
+pub struct StateParts {
+    pub layout_manager: Layouts,
+    pub selected_theme: Theme,
+    pub custom_theme: Option<Theme>,
+    pub main_window: Option<WindowSpec>,
+    pub timezone: UserTimezone,
+    pub sidebar: Sidebar,
+    pub scale_factor: ScaleFactor,
+    pub audio_cfg: AudioStream,
+    pub volume_size_unit: exchange::SizeUnit,
+    pub journal_mode: JournalMode,
+    pub default_kline_config: Option<crate::chart::kline::Config>,
+    pub cache_market_metadata: bool,
+}
+
 impl State {
-    pub fn from_parts(
-        layout_manager: Layouts,
-        selected_theme: Theme,
-        custom_theme: Option<Theme>,
-        main_window: Option<WindowSpec>,
-        timezone: UserTimezone,
-        sidebar: Sidebar,
-        scale_factor: ScaleFactor,
-        audio_cfg: AudioStream,
-        volume_size_unit: exchange::SizeUnit,
-        journal_mode: JournalMode,
-        default_kline_config: Option<crate::chart::kline::Config>,
-        cache_market_metadata: bool,
-    ) -> Self {
+    pub fn from_parts(parts: StateParts) -> Self {
+        let StateParts {
+            layout_manager,
+            selected_theme,
+            custom_theme,
+            main_window,
+            timezone,
+            sidebar,
+            scale_factor,
+            audio_cfg,
+            volume_size_unit,
+            journal_mode,
+            default_kline_config,
+            cache_market_metadata,
+        } = parts;
         State {
             layout_manager,
             selected_theme: Theme(selected_theme.0),

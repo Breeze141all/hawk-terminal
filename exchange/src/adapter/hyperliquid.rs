@@ -793,7 +793,7 @@ pub async fn fetch_klines(
                 hl_kline.high,
                 hl_kline.low,
                 hl_kline.close,
-                (Kline::NO_BUY_SELL_SPLIT, volume),
+                crate::VolumeSplit::Total(f64::from(volume)),
                 ticker_info.min_ticksize,
             );
             klines.push(kline);
@@ -957,7 +957,7 @@ async fn handle_kline_payload<S>(
             hl_kline.high,
             hl_kline.low,
             hl_kline.close,
-            (Kline::NO_BUY_SELL_SPLIT, volume),
+            crate::VolumeSplit::Total(f64::from(volume)),
             ticker_info.min_ticksize,
         );
 

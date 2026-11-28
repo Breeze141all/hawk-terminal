@@ -456,3 +456,54 @@ fn test_ter30_overlay_z_index_and_default_coordinates() {
         .unwrap_or(iced::Point::new(260.0, 72.0));
     assert_eq!(default_sel_pos, iced::Point::new(260.0, 72.0));
 }
+
+#[test]
+fn test_pane_needs_tick_conditional_idle() {
+    let ti = mock_ticker_info("BTCUSDT", Exchange::BinanceLinear);
+    let chart = KlineChart::new(
+        Default::default(),
+        Basis::Time(Timeframe::M5),
+        1.0,
+        &[],
+        vec![],
+        &[],
+        ti,
+        &data::chart::KlineChartKind::Candles,
+        None,
+    );
+
+    let mut state = State {
+        content: Content::Kline {
+            chart: Some(chart),
+            indicators: vec![],
+            layout: Default::default(),
+            kind: data::chart::KlineChartKind::Candles,
+        },
+        streams: ResolvedStream::Ready(vec![]),
+        pending_tick: true,
+        ..Default::default()
+    };
+
+    // Pending tick starts true until invalidate() clears it
+    assert!(state.needs_tick());
+    let _ = state.invalidate(Instant::now());
+    assert!(
+        !state.needs_tick(),
+        "idle pane with resolved streams must not tick"
+    );
+
+    // Market data arrival marks pane dirty -> ticks again
+    state.mark_dirty();
+    assert!(state.needs_tick());
+    let _ = state.invalidate(Instant::now());
+    assert!(!state.needs_tick());
+
+    // Waiting streams require tick
+    state.streams = ResolvedStream::Waiting(vec![PersistStreamKind::Kline(
+        exchange::adapter::PersistKline {
+            ticker: ti.ticker,
+            timeframe: Timeframe::M5,
+        },
+    )]);
+    assert!(state.needs_tick());
+}

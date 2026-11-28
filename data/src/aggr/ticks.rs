@@ -24,18 +24,17 @@ impl TickAccumulation {
             high: trade.price,
             low: trade.price,
             close: trade.price,
-            volume: (
-                if trade.is_sell {
-                    0.0
-                } else {
-                    f64::from(trade.qty)
-                },
-                if trade.is_sell {
-                    f64::from(trade.qty)
-                } else {
-                    0.0
-                },
-            ),
+            volume: if trade.is_sell {
+                exchange::VolumeSplit::BuySell {
+                    buy: 0.0,
+                    sell: f64::from(trade.qty),
+                }
+            } else {
+                exchange::VolumeSplit::BuySell {
+                    buy: f64::from(trade.qty),
+                    sell: 0.0,
+                }
+            },
         };
 
         Self {
@@ -51,11 +50,9 @@ impl TickAccumulation {
         self.kline.low = self.kline.low.min(trade.price);
         self.kline.close = trade.price;
 
-        if trade.is_sell {
-            self.kline.volume.1 += f64::from(trade.qty);
-        } else {
-            self.kline.volume.0 += f64::from(trade.qty);
-        }
+        self.kline
+            .volume
+            .add_trade(f64::from(trade.qty), trade.is_sell);
 
         self.add_trade(trade, step);
     }
@@ -143,7 +140,7 @@ impl TickAggr {
             .map(|dp| (dp, self.datapoints.len() - 1))
     }
 
-    pub fn volume_data(&self) -> BTreeMap<u64, (f32, f32)> {
+    pub fn volume_data(&self) -> BTreeMap<u64, exchange::VolumeSplit> {
         self.into()
     }
 
@@ -300,14 +297,14 @@ impl TickAggr {
     }
 }
 
-impl From<&TickAggr> for BTreeMap<u64, (f32, f32)> {
+impl From<&TickAggr> for BTreeMap<u64, exchange::VolumeSplit> {
     /// Converts datapoints into a map of timestamps and volume data
     fn from(tick_aggr: &TickAggr) -> Self {
         tick_aggr
             .datapoints
             .iter()
             .enumerate()
-            .map(|(idx, dp)| (idx as u64, dp.kline.volume_f32()))
+            .map(|(idx, dp)| (idx as u64, dp.kline.volume))
             .collect()
     }
 }

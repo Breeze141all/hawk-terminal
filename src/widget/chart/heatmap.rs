@@ -749,19 +749,21 @@ impl HeatmapShader {
         let show_volume_indicator = self.indicators.contains(&HeatmapIndicator::Volume);
 
         let built = self.instances.build_instances(
-            &effective_window,
             &self.trades,
             latest_depth,
-            base_price,
-            self.step,
-            self.depth_grid.y_anchor_price(),
-            latest_time,
-            self.anchor.scroll_ref_bucket(),
-            palette,
-            &self.config,
-            &self.ticker_info.market_type(),
-            volume_profile,
-            show_volume_indicator,
+            instance::HeatmapBuildCtx {
+                w: &effective_window,
+                base_price,
+                step: self.step,
+                y_anchor: self.depth_grid.y_anchor_price(),
+                latest_time,
+                scroll_ref_bucket: self.anchor.scroll_ref_bucket(),
+                palette,
+                config: &self.config,
+                market_type: &self.ticker_info.market_type(),
+                profile_kind: volume_profile,
+                show_volume_strip: show_volume_indicator,
+            },
         );
 
         let draw_list = built.draw_list();
@@ -847,17 +849,19 @@ impl HeatmapShader {
 
             self.depth_grid.rebuild_from_historical(
                 &self.depth_history,
-                oldest,
-                newest,
-                recenter_target,
-                self.step,
-                new_steps_per_y_bin,
-                self.qty_scale,
-                rebuild_highest,
-                rebuild_lowest,
-                &market_type,
-                size_in_quote_ccy,
-                order_size_filter,
+                &crate::widget::chart::heatmap::scene::depth_grid::HistoricalRebuildSpec {
+                    oldest_time: oldest,
+                    latest_time: newest,
+                    base_price: recenter_target,
+                    step: self.step,
+                    steps_per_y_bin: new_steps_per_y_bin,
+                    qty_scale: self.qty_scale,
+                    highest: rebuild_highest,
+                    lowest: rebuild_lowest,
+                    market_type: &market_type,
+                    size_in_quote_ccy,
+                    order_size_filter,
+                },
             );
 
             self.data_gen = self.data_gen.wrapping_add(1);

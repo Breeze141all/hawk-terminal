@@ -33,6 +33,32 @@ pub struct GridRing {
     block_max_ask: Vec<u32>,
 }
 
+pub struct HistoricalRebuildSpec<'a> {
+    pub oldest_time: u64,
+    pub latest_time: u64,
+    pub base_price: Price,
+    pub step: PriceStep,
+    pub steps_per_y_bin: i64,
+    pub qty_scale: f32,
+    pub highest: Price,
+    pub lowest: Price,
+    pub market_type: &'a MarketKind,
+    pub size_in_quote_ccy: bool,
+    pub order_size_filter: f32,
+}
+
+struct ScatterSideParams<'a> {
+    x: u32,
+    anchor: Price,
+    step: PriceStep,
+    step_units: i64,
+    qty_scale: f32,
+    is_bid: bool,
+    market_type: &'a MarketKind,
+    size_in_quote_ccy: bool,
+    order_size_filter: f32,
+}
+
 impl Default for GridRing {
     fn default() -> Self {
         Self::new()
@@ -117,18 +143,21 @@ impl GridRing {
     pub fn rebuild_from_historical(
         &mut self,
         hist: &HistoricalDepth,
-        oldest_time: u64,
-        latest_time: u64,
-        base_price: Price,
-        step: PriceStep,
-        steps_per_y_bin: i64,
-        qty_scale: f32,
-        highest: Price,
-        lowest: Price,
-        market_type: &MarketKind,
-        size_in_quote_ccy: bool,
-        order_size_filter: f32,
+        spec: &HistoricalRebuildSpec<'_>,
     ) {
+        let HistoricalRebuildSpec {
+            oldest_time,
+            latest_time,
+            base_price,
+            step,
+            steps_per_y_bin,
+            qty_scale,
+            highest,
+            lowest,
+            market_type,
+            size_in_quote_ccy,
+            order_size_filter,
+        } = *spec;
         if self.aggr_time_ms == 0 || self.tex_w == 0 || self.tex_h == 0 {
             return;
         }
@@ -341,27 +370,31 @@ impl GridRing {
         self.clear_column(x);
         self.scatter_side(
             &depth.bids,
-            x,
-            anchor,
-            step,
-            step_units,
-            qty_scale,
-            true,
-            market_type,
-            size_in_quote_ccy,
-            order_size_filter,
+            ScatterSideParams {
+                x,
+                anchor,
+                step,
+                step_units,
+                qty_scale,
+                is_bid: true,
+                market_type,
+                size_in_quote_ccy,
+                order_size_filter,
+            },
         );
         self.scatter_side(
             &depth.asks,
-            x,
-            anchor,
-            step,
-            step_units,
-            qty_scale,
-            false,
-            market_type,
-            size_in_quote_ccy,
-            order_size_filter,
+            ScatterSideParams {
+                x,
+                anchor,
+                step,
+                step_units,
+                qty_scale,
+                is_bid: false,
+                market_type,
+                size_in_quote_ccy,
+                order_size_filter,
+            },
         );
 
         if let Some(prev_bucket) = prev_bucket_opt {
@@ -551,16 +584,19 @@ impl GridRing {
     fn scatter_side(
         &mut self,
         side: &std::collections::BTreeMap<Price, f32>,
-        x: u32,
-        anchor: Price,
-        step: PriceStep,
-        step_units: i64,
-        qty_scale: f32,
-        is_bid: bool,
-        market_type: &MarketKind,
-        size_in_quote_ccy: bool,
-        order_size_filter: f32,
+        params: ScatterSideParams<'_>,
     ) {
+        let ScatterSideParams {
+            x,
+            anchor,
+            step,
+            step_units,
+            qty_scale,
+            is_bid,
+            market_type,
+            size_in_quote_ccy,
+            order_size_filter,
+        } = params;
         let half_h = (self.tex_h as i64) / 2;
         let w = self.tex_w as usize;
         let x_usize = x as usize;

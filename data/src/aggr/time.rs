@@ -94,9 +94,9 @@ impl<D: DataPoint> TimeSeries<D> {
         }
     }
 
-    pub fn volume_data<'a>(&'a self) -> BTreeMap<u64, (f32, f32)>
+    pub fn volume_data<'a>(&'a self) -> BTreeMap<u64, exchange::VolumeSplit>
     where
-        BTreeMap<u64, (f32, f32)>: From<&'a TimeSeries<D>>,
+        BTreeMap<u64, exchange::VolumeSplit>: From<&'a TimeSeries<D>>,
     {
         self.into()
     }
@@ -288,7 +288,7 @@ impl TimeSeries<KlineDataPoint> {
                         high: trade.price,
                         low: trade.price,
                         close: trade.price,
-                        volume: (0.0, 0.0),
+                        volume: exchange::VolumeSplit::default(),
                     },
                     footprint: KlineTrades::new(),
                     trades_fetched: false,
@@ -308,7 +308,7 @@ impl TimeSeries<KlineDataPoint> {
             for (&time, dp) in self.datapoints.range_mut(start_bucket..=end_bucket) {
                 let is_latest = latest_ts.is_some_and(|latest| time >= latest);
                 let has_trades = !dp.footprint.is_empty();
-                let no_volume = (dp.kline.volume.0 + dp.kline.volume.1) == 0.0;
+                let no_volume = dp.kline.volume.is_zero();
 
                 if is_latest {
                     let first_t = dp.first_trade_time().unwrap_or(0);
@@ -368,7 +368,7 @@ impl TimeSeries<KlineDataPoint> {
             for (&time, dp) in self.datapoints.range_mut(start_bucket..=end_bucket) {
                 let is_latest = latest_ts.is_some_and(|latest| time >= latest);
                 let has_trades = !dp.footprint.is_empty();
-                let no_volume = (dp.kline.volume.0 + dp.kline.volume.1) == 0.0;
+                let no_volume = dp.kline.volume.is_zero();
 
                 if is_latest {
                     let first_t = dp.first_trade_time().unwrap_or(0);
@@ -425,7 +425,7 @@ impl TimeSeries<KlineDataPoint> {
                             high: trades[0].price,
                             low: trades[0].price,
                             close: trades[trades.len() - 1].price,
-                            volume: (0.0, 0.0),
+                            volume: exchange::VolumeSplit::default(),
                         },
                         footprint: KlineTrades::new(),
                         trades_fetched: false,
@@ -463,9 +463,7 @@ impl TimeSeries<KlineDataPoint> {
                     existing.trades_fetched = new_dp.trades_fetched;
                 }
             } else {
-                if new_dp.footprint.is_empty()
-                    && (new_dp.kline.volume.0 + new_dp.kline.volume.1) > 0.0
-                {
+                if new_dp.footprint.is_empty() && !new_dp.kline.volume.is_zero() {
                     new_dp.trades_fetched = false;
                 }
                 self.datapoints.insert(time, new_dp);
@@ -503,10 +501,7 @@ impl TimeSeries<KlineDataPoint> {
         let today_midnight = exchange::clock::today_midnight_ms(self.exchange);
         let cutoff_ms = today_midnight.saturating_sub(lookback_ms);
         for (_t, dp) in self.datapoints.range_mut(cutoff_ms..) {
-            if dp.trades_fetched
-                && dp.footprint.is_empty()
-                && (dp.kline.volume.0 + dp.kline.volume.1) > 0.0
-            {
+            if dp.trades_fetched && dp.footprint.is_empty() && !dp.kline.volume.is_zero() {
                 dp.trades_fetched = false;
             }
         }
@@ -552,7 +547,7 @@ impl TimeSeries<KlineDataPoint> {
                             high: trade.price,
                             low: trade.price,
                             close: trade.price,
-                            volume: (0.0, 0.0),
+                            volume: exchange::VolumeSplit::default(),
                         },
                         footprint: KlineTrades::new(),
                         trades_fetched: is_near_candle_start,
@@ -719,7 +714,7 @@ impl TimeSeries<KlineDataPoint> {
                         && (**t < current_candle_start
                             || (allow_active && **t == current_candle_start))
                         && !dp.trades_fetched
-                        && (dp.kline.volume.0 + dp.kline.volume.1) > 0.0
+                        && !dp.kline.volume.is_zero()
                 })
                 .map(|(&t, _)| t);
 
@@ -754,7 +749,7 @@ impl TimeSeries<KlineDataPoint> {
                     **t < today_midnight
                         && **t < current_candle_start
                         && !dp.trades_fetched
-                        && (dp.kline.volume.0 + dp.kline.volume.1) > 0.0
+                        && !dp.kline.volume.is_zero()
                 })
                 .map(|(&t, _)| t);
 
@@ -774,7 +769,7 @@ impl TimeSeries<KlineDataPoint> {
                 **t >= today_midnight
                     && (**t < current_candle_start || (allow_active && **t == current_candle_start))
                     && !dp.trades_fetched
-                    && (dp.kline.volume.0 + dp.kline.volume.1) > 0.0
+                    && !dp.kline.volume.is_zero()
             })
             .map(|(&t, _)| t);
 
@@ -798,7 +793,7 @@ impl TimeSeries<KlineDataPoint> {
                 .filter(|(t, dp)| {
                     (**t < current_candle_start || (allow_active && **t == current_candle_start))
                         && !dp.trades_fetched
-                        && (dp.kline.volume.0 + dp.kline.volume.1) > 0.0
+                        && !dp.kline.volume.is_zero()
                 })
                 .map(|(&t, _)| t);
 
@@ -874,7 +869,7 @@ pub fn aggregate_trades_for_day(
                 high: trade.price,
                 low: trade.price,
                 close: trade.price,
-                volume: (0.0, 0.0),
+                volume: exchange::VolumeSplit::default(),
             },
             footprint: KlineTrades::new(),
             trades_fetched: false,
@@ -989,13 +984,13 @@ impl TimeSeries<HeatmapDataPoint> {
     }
 }
 
-impl From<&TimeSeries<KlineDataPoint>> for BTreeMap<u64, (f32, f32)> {
+impl From<&TimeSeries<KlineDataPoint>> for BTreeMap<u64, exchange::VolumeSplit> {
     /// Converts datapoints into a map of timestamps and volume data
     fn from(timeseries: &TimeSeries<KlineDataPoint>) -> Self {
         timeseries
             .datapoints
             .iter()
-            .map(|(time, dp)| (*time, dp.kline.volume_f32()))
+            .map(|(time, dp)| (*time, dp.kline.volume))
             .collect()
     }
 }
@@ -1014,7 +1009,10 @@ mod tests {
                 high: Price::from_f32(100.0),
                 low: Price::from_f32(100.0),
                 close: Price::from_f32(100.0),
-                volume: (0.0, 0.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 0.0,
+                    sell: 0.0,
+                },
             },
             footprint: KlineTrades::new(),
             trades_fetched: false,
@@ -1034,8 +1032,13 @@ mod tests {
         assert_eq!(dp.kline.high.to_f32(), 105.0);
         assert_eq!(dp.kline.low.to_f32(), 100.0);
         assert_eq!(dp.kline.close.to_f32(), 105.0);
-        assert_eq!(dp.kline.volume.0, 2.5);
-        assert_eq!(dp.kline.volume.1, 0.0);
+        assert_eq!(
+            dp.kline.volume,
+            exchange::VolumeSplit::BuySell {
+                buy: 2.5,
+                sell: 0.0
+            }
+        );
 
         // Incoming Sell trade at 95.0 with qty 1.5
         let trade_sell = Trade {
@@ -1049,8 +1052,13 @@ mod tests {
         assert_eq!(dp.kline.high.to_f32(), 105.0);
         assert_eq!(dp.kline.low.to_f32(), 95.0);
         assert_eq!(dp.kline.close.to_f32(), 95.0);
-        assert_eq!(dp.kline.volume.0, 2.5);
-        assert_eq!(dp.kline.volume.1, 1.5);
+        assert_eq!(
+            dp.kline.volume,
+            exchange::VolumeSplit::BuySell {
+                buy: 2.5,
+                sell: 1.5
+            }
+        );
     }
 
     #[test]
@@ -1086,7 +1094,13 @@ mod tests {
         let dp2 = ts.datapoints.get(&t2).unwrap();
         assert_eq!(dp2.kline.open.to_f32(), 108.0);
         assert_eq!(dp2.kline.close.to_f32(), 108.0);
-        assert_eq!(dp2.kline.volume.1, 3.0);
+        assert_eq!(
+            dp2.kline.volume,
+            exchange::VolumeSplit::BuySell {
+                buy: 0.0,
+                sell: 3.0
+            }
+        );
     }
 
     #[test]
@@ -1099,7 +1113,10 @@ mod tests {
                 high: Price::from_f32(105.0),
                 low: Price::from_f32(99.0),
                 close: Price::from_f32(102.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             Kline {
                 time: 600_000,
@@ -1107,7 +1124,10 @@ mod tests {
                 high: Price::from_f32(107.0),
                 low: Price::from_f32(101.0),
                 close: Price::from_f32(106.0),
-                volume: (15.0, 15.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 15.0,
+                    sell: 15.0,
+                },
             },
         ];
         let ts = TimeSeries::<KlineDataPoint>::new(Timeframe::M5, step, &klines);
@@ -1127,7 +1147,10 @@ mod tests {
                 high: Price::from_f32(105.0),
                 low: Price::from_f32(99.0),
                 close: Price::from_f32(102.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             Kline {
                 time: 600_000,
@@ -1135,7 +1158,10 @@ mod tests {
                 high: Price::from_f32(107.0),
                 low: Price::from_f32(101.0),
                 close: Price::from_f32(106.0),
-                volume: (15.0, 15.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 15.0,
+                    sell: 15.0,
+                },
             },
         ];
         let mut ts = TimeSeries::<KlineDataPoint>::new(Timeframe::M5, step, &klines);
@@ -1158,7 +1184,10 @@ mod tests {
             high: Price::from_f32(100.0),
             low: Price::from_f32(100.0),
             close: Price::from_f32(100.0),
-            volume: (0.0, 0.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 0.0,
+                sell: 0.0,
+            },
         }];
         let ts = TimeSeries::<KlineDataPoint>::new(Timeframe::M5, step, &klines);
         assert_eq!(ts.suggest_trade_fetch_range(200_000, 800_000), None);
@@ -1176,7 +1205,10 @@ mod tests {
                 high: Price::from_f32(77100.0),
                 low: Price::from_f32(76900.0),
                 close: Price::from_f32(77050.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             Kline {
                 time: t_sep12,
@@ -1184,7 +1216,10 @@ mod tests {
                 high: Price::from_f32(77200.0),
                 low: Price::from_f32(77000.0),
                 close: Price::from_f32(77150.0),
-                volume: (15.0, 15.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 15.0,
+                    sell: 15.0,
+                },
             },
         ];
         let mut ts = TimeSeries::<KlineDataPoint>::new(Timeframe::M15, step, &klines);
@@ -1238,7 +1273,10 @@ mod tests {
                 high: Price::from_f32(105.0),
                 low: Price::from_f32(99.0),
                 close: Price::from_f32(102.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             Kline {
                 time: 300_000,
@@ -1246,7 +1284,10 @@ mod tests {
                 high: Price::from_f32(107.0),
                 low: Price::from_f32(101.0),
                 close: Price::from_f32(106.0),
-                volume: (15.0, 15.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 15.0,
+                    sell: 15.0,
+                },
             },
             Kline {
                 time: 600_000,
@@ -1254,7 +1295,10 @@ mod tests {
                 high: Price::from_f32(110.0),
                 low: Price::from_f32(105.0),
                 close: Price::from_f32(108.0),
-                volume: (20.0, 20.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 20.0,
+                    sell: 20.0,
+                },
             },
         ];
         let mut ts = TimeSeries::<KlineDataPoint>::new(Timeframe::M5, step, &klines);
@@ -1300,7 +1344,10 @@ mod tests {
                 high: Price::from_f32(105.0),
                 low: Price::from_f32(99.0),
                 close: Price::from_f32(102.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             Kline {
                 time: today_candle_time,
@@ -1308,7 +1355,10 @@ mod tests {
                 high: Price::from_f32(107.0),
                 low: Price::from_f32(101.0),
                 close: Price::from_f32(106.0),
-                volume: (15.0, 15.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 15.0,
+                    sell: 15.0,
+                },
             },
         ];
         let mut ts = TimeSeries::<KlineDataPoint>::new(Timeframe::M5, step, &klines);
@@ -1344,7 +1394,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(99.0),
             close: Price::from_f32(102.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         }];
         let ts = TimeSeries::<KlineDataPoint>::new(interval, step, &klines);
 
@@ -1369,7 +1422,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(99.0),
             close: Price::from_f32(102.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         }];
 
         // 1. Unset exchange -> active candle is not suggested
@@ -1443,7 +1499,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(99.0),
             close: Price::from_f32(102.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         }];
         let mut ts = TimeSeries::<KlineDataPoint>::new(interval, step, &klines);
 
@@ -1604,7 +1663,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(99.0),
             close: Price::from_f32(102.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         }];
         let mut ts = TimeSeries::<KlineDataPoint>::new(Timeframe::M5, step, &klines);
         assert!(!ts.datapoints.get(&100_000).unwrap().trades_fetched);
@@ -1643,7 +1705,10 @@ mod tests {
                 high: Price::from_f32(105.0),
                 low: Price::from_f32(99.0),
                 close: Price::from_f32(102.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             Kline {
                 time: 300_000,
@@ -1651,7 +1716,10 @@ mod tests {
                 high: Price::from_f32(107.0),
                 low: Price::from_f32(101.0),
                 close: Price::from_f32(106.0),
-                volume: (15.0, 15.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 15.0,
+                    sell: 15.0,
+                },
             },
         ];
         let mut ts = TimeSeries::<KlineDataPoint>::new(Timeframe::M5, step, &klines);
@@ -1680,7 +1748,10 @@ mod tests {
                 high: Price::from_f32(105.0),
                 low: Price::from_f32(99.0),
                 close: Price::from_f32(102.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             Kline {
                 time: 300_000,
@@ -1688,7 +1759,10 @@ mod tests {
                 high: Price::from_f32(107.0),
                 low: Price::from_f32(101.0),
                 close: Price::from_f32(106.0),
-                volume: (15.0, 15.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 15.0,
+                    sell: 15.0,
+                },
             },
             Kline {
                 time: 600_000,
@@ -1696,7 +1770,10 @@ mod tests {
                 high: Price::from_f32(110.0),
                 low: Price::from_f32(105.0),
                 close: Price::from_f32(108.0),
-                volume: (20.0, 20.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 20.0,
+                    sell: 20.0,
+                },
             },
         ];
         let mut ts = TimeSeries::<KlineDataPoint>::new(Timeframe::M5, step, &klines);
@@ -1841,7 +1918,10 @@ mod tests {
                 high: Price::from_f32(105.0),
                 low: Price::from_f32(99.0),
                 close: Price::from_f32(102.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             Kline {
                 time: current_candle_start,
@@ -1849,7 +1929,10 @@ mod tests {
                 high: Price::from_f32(106.0),
                 low: Price::from_f32(101.0),
                 close: Price::from_f32(105.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
         ];
 
@@ -1889,7 +1972,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(99.0),
             close: Price::from_f32(102.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         }];
 
         // Live trade arrives mid-candle (e.g. 45 minutes into the 1h candle)
@@ -1935,7 +2021,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(99.0),
             close: Price::from_f32(102.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         }];
 
         let mut ts = TimeSeries::<KlineDataPoint>::new(interval, step, &klines)
@@ -2005,7 +2094,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(99.0),
             close: Price::from_f32(102.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         }];
 
         let mut ts = TimeSeries::<KlineDataPoint>::new(interval, step, &klines)
@@ -2054,7 +2146,10 @@ mod tests {
             high: Price::from_f32(110.0),
             low: Price::from_f32(90.0),
             close: Price::from_f32(105.0),
-            volume: (10.0, 10.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 10.0,
+                sell: 10.0,
+            },
         };
         let k2 = Kline {
             time: 120_000,
@@ -2062,7 +2157,10 @@ mod tests {
             high: Price::from_f32(102.0),
             low: Price::from_f32(98.0),
             close: Price::from_f32(101.0),
-            volume: (5.0, 5.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 5.0,
+                sell: 5.0,
+            },
         };
         let k3 = Kline {
             time: 180_000,
@@ -2070,7 +2168,10 @@ mod tests {
             high: Price::from_f32(105.0),
             low: Price::from_f32(10.0),
             close: Price::from_f32(40.0),
-            volume: (20.0, 20.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 20.0,
+                sell: 20.0,
+            },
         };
 
         ts.insert_klines(&[k1, k2, k3]);
@@ -2115,7 +2216,10 @@ mod tests {
                 high: Price::from_f32(105.0),
                 low: Price::from_f32(95.0),
                 close: Price::from_f32(100.0),
-                volume: (1.0, 1.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 1.0,
+                    sell: 1.0,
+                },
             });
         }
 
@@ -2203,7 +2307,10 @@ mod tests {
                 high: Price::from_f32(110.0),
                 low: Price::from_f32(90.0),
                 close: Price::from_f32(105.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             footprint: KlineTrades::new(),
             trades_fetched: false,
@@ -2273,7 +2380,10 @@ mod tests {
                 high: Price::from_f32(110.0),
                 low: Price::from_f32(90.0),
                 close: Price::from_f32(105.0),
-                volume: (10.0, 10.0),
+                volume: exchange::VolumeSplit::BuySell {
+                    buy: 10.0,
+                    sell: 10.0,
+                },
             },
             footprint: KlineTrades::new(),
             trades_fetched: true, // Marked fetched, but footprint is empty!
@@ -2308,7 +2418,10 @@ mod tests {
                     high: Price::from_f32(price + 2.0),
                     low: Price::from_f32(price - 2.0),
                     close: Price::from_f32(price + 0.5),
-                    volume: (5.0, 5.0),
+                    volume: exchange::VolumeSplit::BuySell {
+                        buy: 5.0,
+                        sell: 5.0,
+                    },
                 },
                 footprint: KlineTrades::new(),
                 trades_fetched: false,

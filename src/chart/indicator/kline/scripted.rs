@@ -1405,7 +1405,10 @@ mod tests {
                         high: Price::from_f32(105.0),
                         low: Price::from_f32(95.0),
                         close: Price::from_f32(102.0),
-                        volume: (10.0, 10.0),
+                        volume: exchange::VolumeSplit::BuySell {
+                            buy: 10.0,
+                            sell: 10.0,
+                        },
                     },
                     footprint: data::chart::kline::KlineTrades::new(),
                     trades_fetched: true,
@@ -1697,7 +1700,10 @@ mod tests {
                             high: Price::from_f32(105.0),
                             low: Price::from_f32(95.0),
                             close: Price::from_f32(102.0),
-                            volume: (10.0, 10.0),
+                            volume: exchange::VolumeSplit::BuySell {
+                                buy: 10.0,
+                                sell: 10.0,
+                            },
                         },
                         footprint: data::chart::kline::KlineTrades::new(),
                         trades_fetched: true,
