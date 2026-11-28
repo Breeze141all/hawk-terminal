@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "hawk-terminal"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "arboard",
  "arrow-array",
