@@ -892,12 +892,14 @@ pub fn aggregate_trades_for_day(
         entry.add_trade(trade, step);
     }
 
-    let today_date = chrono::Utc::now().date_naive();
-    let today_midnight = today_date
+    let today_midnight = chrono::Utc::now()
+        .date_naive()
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis() as u64;
+        .map(|dt| dt.and_utc().timestamp_millis() as u64)
+        .unwrap_or_else(|| {
+            let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+            (now_ms / 86_400_000) * 86_400_000
+        });
 
     for (&time, dp) in map.iter_mut() {
         dp.calculate_poc();

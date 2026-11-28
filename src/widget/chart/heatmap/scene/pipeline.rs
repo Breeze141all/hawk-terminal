@@ -184,12 +184,11 @@ impl Pipeline {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: Some(
-                                std::num::NonZeroU64::new(
-                                    std::mem::size_of::<CameraUniform>() as u64
-                                )
-                                .unwrap(),
-                            ),
+                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                CameraUniform,
+                            >(
+                            )
+                                as u64),
                         },
                         count: None,
                     },
@@ -199,12 +198,11 @@ impl Pipeline {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: Some(
-                                std::num::NonZeroU64::new(
-                                    std::mem::size_of::<ParamsUniform>() as u64
-                                )
-                                .unwrap(),
-                            ),
+                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                ParamsUniform,
+                            >(
+                            )
+                                as u64),
                         },
                         count: None,
                     },
@@ -707,15 +705,20 @@ impl Pipeline {
             }
         }
 
-        let needs_resize = {
-            let gpu = self.per_scene.get(&id).unwrap();
-            gpu.heatmap_tex_size != (width, height)
+        let Some(needs_resize) = self
+            .per_scene
+            .get(&id)
+            .map(|gpu| gpu.heatmap_tex_size != (width, height))
+        else {
+            return;
         };
         if needs_resize {
             self.resize_heatmap_textures_u32(id, device, width, height);
         }
 
-        let heatmap_tex = self.per_scene.get(&id).unwrap().heatmap_tex.clone();
+        let Some(heatmap_tex) = self.per_scene.get(&id).map(|gpu| gpu.heatmap_tex.clone()) else {
+            return;
+        };
 
         for col in heatmap_cols {
             let x = col.x;
@@ -734,8 +737,9 @@ impl Pipeline {
             );
         }
 
-        let gpu = self.per_scene.get_mut(&id).unwrap();
-        gpu.heatmap_uploaded_gen = generation;
+        if let Some(gpu) = self.per_scene.get_mut(&id) {
+            gpu.heatmap_uploaded_gen = generation;
+        }
     }
 
     pub fn update_heatmap_textures_u32(
@@ -762,15 +766,20 @@ impl Pipeline {
         debug_assert_eq!(bid_col_u32.len(), (width * height) as usize);
         debug_assert_eq!(ask_col_u32.len(), (width * height) as usize);
 
-        let needs_resize = {
-            let gpu = self.per_scene.get(&id).unwrap();
-            gpu.heatmap_tex_size != (width, height)
+        let Some(needs_resize) = self
+            .per_scene
+            .get(&id)
+            .map(|gpu| gpu.heatmap_tex_size != (width, height))
+        else {
+            return;
         };
         if needs_resize {
             self.resize_heatmap_textures_u32(id, device, width, height);
         }
 
-        let heatmap_tex = self.per_scene.get(&id).unwrap().heatmap_tex.clone();
+        let Some(heatmap_tex) = self.per_scene.get(&id).map(|gpu| gpu.heatmap_tex.clone()) else {
+            return;
+        };
 
         Self::write_rg32u_texture_full(
             queue,
@@ -782,8 +791,9 @@ impl Pipeline {
             &mut self.heatmap_upload_scratch,
         );
 
-        let gpu = self.per_scene.get_mut(&id).unwrap();
-        gpu.heatmap_uploaded_gen = generation;
+        if let Some(gpu) = self.per_scene.get_mut(&id) {
+            gpu.heatmap_uploaded_gen = generation;
+        }
     }
 
     #[inline]
@@ -902,7 +912,9 @@ impl Pipeline {
         width: u32,
         height: u32,
     ) {
-        let gpu = self.per_scene.get_mut(&id).unwrap();
+        let Some(gpu) = self.per_scene.get_mut(&id) else {
+            return;
+        };
         let layout = &self.heatmap_tex_bind_group_layout;
 
         gpu.heatmap_tex = device.create_texture(&wgpu::TextureDescriptor {

@@ -278,7 +278,7 @@ impl Price {
     #[inline]
     pub fn to_string<const MIN: i8, const MAX: i8>(self, precision: Power10<MIN, MAX>) -> String {
         let mut out = String::with_capacity(24);
-        self.fmt_into(precision, &mut out).unwrap();
+        let _ = self.fmt_into(precision, &mut out);
         out
     }
 

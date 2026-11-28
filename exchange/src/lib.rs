@@ -496,7 +496,7 @@ impl Ticker {
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(Self::MAX_LEN as usize);
-        std::str::from_utf8(&self.bytes[..end]).unwrap()
+        std::str::from_utf8(&self.bytes[..end]).unwrap_or("")
     }
 
     #[inline]
@@ -507,7 +507,7 @@ impl Ticker {
                 .iter()
                 .position(|&b| b == 0)
                 .unwrap_or(Self::MAX_LEN as usize);
-            std::str::from_utf8(&self.display_bytes[..end]).unwrap()
+            std::str::from_utf8(&self.display_bytes[..end]).unwrap_or("")
         } else {
             self.as_str()
         }

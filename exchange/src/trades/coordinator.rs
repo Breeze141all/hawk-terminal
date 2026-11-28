@@ -48,13 +48,13 @@ impl TradeCoordinator {
 
     /// Prune lock entries older than 2 days from current_date.
     pub fn prune_old_locks(&self, current_date: NaiveDate) {
-        let mut map = self.locks.lock().unwrap();
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|&(_, date), _| current_date.signed_duration_since(date).num_days().abs() <= 2);
     }
 
     /// Retrieve or create the mutex for a given ticker and date.
     pub fn get_lock(&self, ticker: Ticker, date: NaiveDate) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.locks.lock().unwrap();
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         map.entry((ticker, date))
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
@@ -66,7 +66,7 @@ impl TradeCoordinator {
         if from_time < now_ms.saturating_sub(120_000) {
             return false;
         }
-        let map = self.tip_cache.lock().unwrap();
+        let map = self.tip_cache.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&ticker).is_some_and(|freshness| {
             from_time >= freshness.last_trade_t
                 && freshness.last_poll.elapsed() < Duration::from_millis(ACTIVE_TIP_COOLDOWN_MS)
@@ -75,7 +75,7 @@ impl TradeCoordinator {
 
     /// Record that the active candle tip was queried.
     pub fn record_tip_poll(&self, ticker: Ticker, from_time: u64, last_trade_t: Option<u64>) {
-        let mut map = self.tip_cache.lock().unwrap();
+        let mut map = self.tip_cache.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(
             ticker,
             TipFreshness {
@@ -87,7 +87,7 @@ impl TradeCoordinator {
 
     /// Clear tip freshness cache (for testing or manual cache invalidate).
     pub fn clear_tip_cache(&self) {
-        let mut map = self.tip_cache.lock().unwrap();
+        let mut map = self.tip_cache.lock().unwrap_or_else(|e| e.into_inner());
         map.clear();
     }
 
@@ -117,15 +117,19 @@ impl TradeCoordinator {
         let _guard = lock.lock().await;
 
         // 1. Cache fast-path check: another panel may have populated the cache while we waited
-        let cached_trades =
-            cache::load_intraday_trades_from_cache(&data_path, &ticker_info, today_date);
+        let cached_trades = cache::load_intraday_trades_from_cache_async(
+            data_path.clone(),
+            ticker_info,
+            today_date,
+        )
+        .await;
         let max_cached = cached_trades
             .as_ref()
             .and_then(|c| c.last().map(|t| t.time));
         if let Some(cached) = cached_trades
-            && !cached.is_empty()
+            && let Some(last_trade) = cached.last()
         {
-            let t_last = cached.last().unwrap().time;
+            let t_last = last_trade.time;
             if from_time <= t_last {
                 let start_idx = cached.partition_point(|t| t.time < from_time);
                 let in_gap = start_idx < cached.len()
@@ -195,7 +199,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> SingleFlight<K, V> {
         let mut make_fut = Some(make_fut);
         loop {
             let (rx, is_leader) = {
-                let mut map = self.in_flight.lock().unwrap();
+                let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(tx) = map.get(&key) {
                     (tx.subscribe(), false)
                 } else {
@@ -227,7 +231,11 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> SingleFlight<K, V> {
             impl<'a, K: Eq + std::hash::Hash + Clone, V> Drop for Guard<'a, K, V> {
                 fn drop(&mut self) {
                     if !self.completed {
-                        let mut map = self.flight.in_flight.lock().unwrap();
+                        let mut map = self
+                            .flight
+                            .in_flight
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         map.remove(&self.key);
                     }
                 }
@@ -245,7 +253,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> SingleFlight<K, V> {
             let result = fut.await;
             guard.completed = true;
 
-            let mut map = self.in_flight.lock().unwrap();
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(tx) = map.remove(&key) {
                 let _ = tx.send(Some(result.clone()));
             }
@@ -719,5 +727,71 @@ mod tests {
         assert!(map.contains_key(&(ticker, day_minus_1)));
         assert!(map.contains_key(&(ticker, today)));
         assert!(!map.contains_key(&(ticker, day_minus_5)));
+    }
+
+    #[test]
+    fn test_trade_coordinator_recovers_from_poisoned_mutexes() {
+        let coordinator = Arc::new(TradeCoordinator::new());
+        let coord_for_thread = coordinator.clone();
+
+        let _ = std::thread::spawn(move || {
+            let _locks_guard = coord_for_thread.locks.lock().unwrap();
+            let _tip_guard = coord_for_thread.tip_cache.lock().unwrap();
+            panic!("intentional panic to poison coordinator mutexes");
+        })
+        .join();
+
+        let ticker = Ticker::new("BTCUSDT", Exchange::BinanceLinear);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
+
+        let _lock = coordinator.get_lock(ticker, today);
+        coordinator.prune_old_locks(today);
+        coordinator.record_tip_poll(ticker, 1_000, Some(1_500));
+        let _ = coordinator.is_tip_fresh(ticker, 1_500);
+        coordinator.clear_tip_cache();
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_fetch_intraday_does_not_starve_tokio_timer() {
+        let coordinator = Arc::new(TradeCoordinator::new());
+        let temp_dir =
+            std::env::temp_dir().join(format!("hawk_coord_conc_{}", uuid::Uuid::new_v4()));
+        let today_midnight = 1_700_000_000_000u64;
+
+        let timer_ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_clone = timer_ticks.clone();
+        let timer_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(10));
+            for _ in 0..10 {
+                interval.tick().await;
+                ticks_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut fetch_handles = Vec::new();
+        for sym in ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"] {
+            let coord = coordinator.clone();
+            let dir = temp_dir.clone();
+            let ticker = Ticker::new(sym, Exchange::BinanceLinear);
+            let ti = TickerInfo::new(ticker, 0.1, 0.001, None);
+            fetch_handles.push(tokio::spawn(async move {
+                coord
+                    .fetch_intraday(
+                        ti,
+                        today_midnight + 1_000,
+                        dir,
+                        today_midnight,
+                        |_, f, _| async move { Ok((Vec::new(), f + 60_000)) },
+                    )
+                    .await
+            }));
+        }
+
+        timer_handle.await.unwrap();
+        for h in fetch_handles {
+            h.await.unwrap().unwrap();
+        }
+        assert_eq!(timer_ticks.load(Ordering::SeqCst), 10);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

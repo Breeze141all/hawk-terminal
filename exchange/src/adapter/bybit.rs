@@ -31,9 +31,9 @@ use std::{
 };
 
 use crate::trades::cache::{
-    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, load_intraday_trades_from_cache,
-    load_raw_trades_from_cache, save_intraday_trades_to_cache, save_raw_trades_to_cache,
-    slice_cached_trades,
+    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, load_intraday_trades_from_cache_async,
+    load_raw_trades_from_cache_async, save_intraday_trades_to_cache_async,
+    save_raw_trades_to_cache_async, slice_cached_trades,
 };
 
 const WS_DOMAIN: &str = "stream.bybit.com";
@@ -1143,7 +1143,8 @@ pub async fn get_hist_trades(
     base_path: PathBuf,
 ) -> Result<Vec<Trade>, AdapterError> {
     if USE_BINARY_CACHE
-        && let Some(trades) = load_raw_trades_from_cache(&base_path, &ticker_info, date)
+        && let Some(trades) =
+            load_raw_trades_from_cache_async(base_path.clone(), ticker_info, date).await
     {
         log::info!(
             "Using binary cached Bybit trades for {date} ({} trades)",
@@ -1289,7 +1290,9 @@ pub async fn get_hist_trades(
 
     if USE_BINARY_CACHE
         && !trades.is_empty()
-        && let Err(e) = save_raw_trades_to_cache(&base_path, &ticker_info, date, &trades)
+        && let Err(e) =
+            save_raw_trades_to_cache_async(base_path.clone(), ticker_info, date, trades.clone())
+                .await
     {
         log::warn!("Failed to save Bybit binary cache: {e}");
     }
@@ -1305,10 +1308,12 @@ async fn fetch_trades_from_intraday_cache_or_rest(
     day_end_fallback: u64,
 ) -> Result<(Vec<Trade>, u64), AdapterError> {
     let cached =
-        load_intraday_trades_from_cache(data_path, &ticker_info, target_date).unwrap_or_default();
-    if !cached.is_empty() {
-        let t_first = cached.first().unwrap().time;
-        let t_last = cached.last().unwrap().time;
+        load_intraday_trades_from_cache_async(data_path.to_path_buf(), ticker_info, target_date)
+            .await
+            .unwrap_or_default();
+    if let (Some(first_trade), Some(last_trade)) = (cached.first(), cached.last()) {
+        let t_first = first_trade.time;
+        let t_last = last_trade.time;
 
         if from_time < t_first {
             let new_trades = fetch_intraday_trades(ticker_info, from_time).await?;
@@ -1317,12 +1322,13 @@ async fn fetch_trades_from_intraday_cache_or_rest(
                     .last()
                     .map(|t| t.time.saturating_add(1))
                     .unwrap_or(t_first);
-                let _ = save_intraday_trades_to_cache(
-                    data_path,
-                    &ticker_info,
+                let _ = save_intraday_trades_to_cache_async(
+                    data_path.to_path_buf(),
+                    ticker_info,
                     target_date,
-                    &new_trades,
-                );
+                    new_trades.clone(),
+                )
+                .await;
                 return Ok((new_trades, next_from));
             } else {
                 return Ok(slice_cached_trades(&cached, 0, INTRADAY_MAX_GAP_MS, 1000));
@@ -1341,12 +1347,13 @@ async fn fetch_trades_from_intraday_cache_or_rest(
                         .last()
                         .map(|t| t.time.saturating_add(1))
                         .unwrap_or_else(|| cached[start_idx].time);
-                    let _ = save_intraday_trades_to_cache(
-                        data_path,
-                        &ticker_info,
+                    let _ = save_intraday_trades_to_cache_async(
+                        data_path.to_path_buf(),
+                        ticker_info,
                         target_date,
-                        &new_trades,
-                    );
+                        new_trades.clone(),
+                    )
+                    .await;
                     return Ok((new_trades, next_from));
                 }
             }
@@ -1367,7 +1374,13 @@ async fn fetch_trades_from_intraday_cache_or_rest(
         .unwrap_or(day_end_fallback);
 
     if !new_trades.is_empty() {
-        let _ = save_intraday_trades_to_cache(data_path, &ticker_info, target_date, &new_trades);
+        let _ = save_intraday_trades_to_cache_async(
+            data_path.to_path_buf(),
+            ticker_info,
+            target_date,
+            new_trades.clone(),
+        )
+        .await;
     }
     Ok((new_trades, next_from))
 }
@@ -1403,9 +1416,8 @@ pub async fn fetch_trades(
         .succ_opt()
         .unwrap_or(from_date)
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis() as u64;
+        .map(|dt| dt.and_utc().timestamp_millis() as u64)
+        .unwrap_or(from_time.saturating_add(86_400_000));
 
     let max_days = crate::fetcher::trade_history_lookback_days() as i64;
     let cutoff_date = chrono::Utc::now().date_naive() - chrono::Duration::days(max_days);
@@ -1418,7 +1430,8 @@ pub async fn fetch_trades(
 
     // Check if recent past day is already completely cached in intraday cache
     if is_recent
-        && let Some(cached) = load_intraday_trades_from_cache(&data_path, &ticker_info, from_date)
+        && let Some(cached) =
+            load_intraday_trades_from_cache_async(data_path.clone(), ticker_info, from_date).await
         && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
     {
         let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
@@ -1427,7 +1440,13 @@ pub async fn fetch_trades(
             && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
             && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
         if is_full {
-            let _ = save_raw_trades_to_cache(&data_path, &ticker_info, from_date, &cached);
+            let _ = save_raw_trades_to_cache_async(
+                data_path.clone(),
+                ticker_info,
+                from_date,
+                cached.clone(),
+            )
+            .await;
             return Ok((cached, next_day_start));
         }
     }

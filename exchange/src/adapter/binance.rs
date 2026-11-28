@@ -1805,11 +1805,16 @@ async fn fetch_trades_from_intraday_cache_or_rest(
     data_path: &Path,
     day_end_fallback: u64,
 ) -> Result<(Vec<Trade>, u64), AdapterError> {
-    let cached =
-        load_intraday_trades_from_cache(data_path, &ticker_info, target_date).unwrap_or_default();
-    if !cached.is_empty() {
-        let t_first = cached.first().unwrap().time;
-        let t_last = cached.last().unwrap().time;
+    let cached = crate::trades::cache::load_intraday_trades_from_cache_async(
+        data_path.to_path_buf(),
+        ticker_info,
+        target_date,
+    )
+    .await
+    .unwrap_or_default();
+    if let (Some(first_trade), Some(last_trade)) = (cached.first(), cached.last()) {
+        let t_first = first_trade.time;
+        let t_last = last_trade.time;
 
         if from_time < t_first {
             let new_trades =
@@ -1941,13 +1946,11 @@ pub async fn fetch_trades(
         .ok_or_else(|| AdapterError::ParseError("Invalid timestamp".into()))?
         .date_naive();
 
-    let next_day_start = from_date
-        .succ_opt()
-        .unwrap_or(from_date)
+    let next_day_date = from_date.succ_opt().unwrap_or(from_date);
+    let next_day_start = next_day_date
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis() as u64;
+        .map(|dt| dt.and_utc().timestamp_millis() as u64)
+        .unwrap_or(from_time.saturating_add(86_400_000));
 
     let max_days = crate::fetcher::trade_history_lookback_days() as i64;
     let cutoff_date = chrono::Utc::now().date_naive() - chrono::Duration::days(max_days);
@@ -1960,7 +1963,12 @@ pub async fn fetch_trades(
 
     // Check if recent past day is already completely cached in intraday cache
     if is_recent
-        && let Some(cached) = load_intraday_trades_from_cache(&data_path, &ticker_info, from_date)
+        && let Some(cached) = crate::trades::cache::load_intraday_trades_from_cache_async(
+            data_path.clone(),
+            ticker_info,
+            from_date,
+        )
+        .await
         && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
     {
         let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
@@ -1969,7 +1977,13 @@ pub async fn fetch_trades(
             && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
             && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
         if is_full {
-            let _ = save_raw_trades_to_cache(&data_path, &ticker_info, from_date, &cached);
+            let _ = crate::trades::cache::save_raw_trades_to_cache_async(
+                data_path.clone(),
+                ticker_info,
+                from_date,
+                cached.clone(),
+            )
+            .await;
             return Ok((cached, next_day_start));
         }
     }
@@ -2163,60 +2177,8 @@ pub async fn get_hist_trades(
     let market_subpath = raw_trade_subpath(&ticker_info);
     let base_market_path = base_path.join(&market_subpath);
 
-    std::fs::create_dir_all(&base_market_path)
-        .map_err(|e| AdapterError::ParseError(format!("Failed to create directories: {e}")))?;
-
     let bin_file_name = format!("{symbol_upper}-aggTrades-{}.bin", date.format("%Y-%m-%d"));
     let base_bin_path = base_market_path.join(&bin_file_name);
-
-    if USE_BINARY_CACHE && base_bin_path.exists() {
-        match std::fs::read(&base_bin_path) {
-            Ok(bytes) => match decode_trades_binary(&bytes) {
-                Ok(trades) => {
-                    let is_full = date.and_hms_opt(0, 0, 0).is_some_and(|dt| {
-                        let day_start = dt.and_utc().timestamp_millis() as u64;
-                        let day_end = day_start + 86_400_000 - 1;
-                        let first_t = trades.first().map(|t| t.time).unwrap_or(0);
-                        let last_t = trades.last().map(|t| t.time).unwrap_or(0);
-                        let starts_near_open = first_t <= day_start + 600_000;
-                        let reaches_day_end = last_t >= day_end.saturating_sub(600_000);
-                        !trades.is_empty() && (starts_near_open || reaches_day_end)
-                    });
-
-                    if is_full {
-                        log::info!(
-                            "Using binary cached {} ({} trades)",
-                            base_bin_path.display(),
-                            trades.len()
-                        );
-                        return Ok(trades);
-                    } else {
-                        log::warn!(
-                            "Cached binary archive {:?} is incomplete ({} trades), removing to download full archive",
-                            base_bin_path,
-                            trades.len()
-                        );
-                        let _ = std::fs::remove_file(&base_bin_path);
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Corrupted binary cache {:?}: {}, removing and falling back to zip",
-                        base_bin_path,
-                        e
-                    );
-                    let _ = std::fs::remove_file(&base_bin_path);
-                }
-            },
-            Err(e) => {
-                log::warn!(
-                    "Failed to read binary cache {:?}: {}, falling back to zip",
-                    base_bin_path,
-                    e
-                );
-            }
-        }
-    }
 
     let zip_file_name = format!(
         "{}-aggTrades-{}.zip",
@@ -2226,94 +2188,170 @@ pub async fn get_hist_trades(
     let zip_path = format!("{market_subpath}/{zip_file_name}");
     let base_zip_path = base_market_path.join(&zip_file_name);
 
-    if std::fs::metadata(&base_zip_path).is_ok() {
-        log::info!("Using cached {}", zip_path);
-    } else {
-        let url = format!("https://data.binance.vision/{zip_path}");
-
-        log::info!("Downloading from {}", url);
-
-        let resp = limiter::HTTP_CLIENT
-            .get(&url)
-            .send()
-            .await
-            .map_err(AdapterError::FetchError)?;
-
-        if !resp.status().is_success() {
-            return Err(AdapterError::InvalidRequest(format!(
-                "Failed to fetch from {}: {}",
-                url,
-                resp.status()
-            )));
-        }
-
-        let body = resp.bytes().await.map_err(AdapterError::FetchError)?;
-
-        let temp_zip_path = base_zip_path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-        std::fs::write(&temp_zip_path, &body).map_err(|e| {
-            AdapterError::ParseError(format!("Failed to write zip file: {e}, {base_zip_path:?}"))
-        })?;
-        if base_zip_path.exists() {
-            let _ = std::fs::remove_file(&base_zip_path);
-        }
-        if let Err(e) = std::fs::rename(&temp_zip_path, &base_zip_path) {
-            log::warn!("Failed to rename {temp_zip_path:?} to {base_zip_path:?}: {e}");
-        }
+    enum CacheLookup {
+        CachedTrades(Vec<Trade>),
+        HasZip,
+        NeedsDownload,
     }
 
-    let target_path = if base_zip_path.exists() {
-        &base_zip_path
-    } else {
-        // Fall back to any tmp file if rename failed
-        &base_zip_path
-    };
+    let lookup_bin = base_bin_path.clone();
+    let lookup_zip = base_zip_path.clone();
+    let lookup_market_dir = base_market_path.clone();
+    let lookup = tokio::task::spawn_blocking(move || -> Result<CacheLookup, AdapterError> {
+        std::fs::create_dir_all(&lookup_market_dir)
+            .map_err(|e| AdapterError::ParseError(format!("Failed to create directories: {e}")))?;
 
-    let trades = match std::fs::File::open(target_path) {
-        Ok(file) => {
-            let mut archive = zip::ZipArchive::new(file)
-                .map_err(|e| AdapterError::ParseError(format!("Failed to unzip file: {e}")))?;
+        if USE_BINARY_CACHE && lookup_bin.exists() {
+            match std::fs::read(&lookup_bin) {
+                Ok(bytes) => match decode_trades_binary(&bytes) {
+                    Ok(trades) => {
+                        let is_full = date.and_hms_opt(0, 0, 0).is_some_and(|dt| {
+                            let day_start = dt.and_utc().timestamp_millis() as u64;
+                            let day_end = day_start + 86_400_000 - 1;
+                            let first_t = trades.first().map(|t| t.time).unwrap_or(0);
+                            let last_t = trades.last().map(|t| t.time).unwrap_or(0);
+                            let starts_near_open = first_t <= day_start + 600_000;
+                            let reaches_day_end = last_t >= day_end.saturating_sub(600_000);
+                            !trades.is_empty() && (starts_near_open || reaches_day_end)
+                        });
 
-            let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
-
-            let mut trades = Vec::new();
-            for i in 0..archive.len() {
-                let csv_file = archive
-                    .by_index(i)
-                    .map_err(|e| AdapterError::ParseError(format!("Failed to read csv: {e}")))?;
-
-                let mut csv_reader = ReaderBuilder::new()
-                    .has_headers(false)
-                    .flexible(true)
-                    .from_reader(BufReader::new(csv_file));
-
-                trades.extend(csv_reader.records().filter_map(|record| {
-                    record.ok().and_then(|rec| {
-                        parse_binance_csv_record(&rec, &ticker_info, size_in_quote_ccy)
-                    })
-                }));
+                        if is_full {
+                            log::info!(
+                                "Using binary cached {} ({} trades)",
+                                lookup_bin.display(),
+                                trades.len()
+                            );
+                            return Ok(CacheLookup::CachedTrades(trades));
+                        } else {
+                            log::warn!(
+                                "Cached binary archive {:?} is incomplete ({} trades), removing to download full archive",
+                                lookup_bin,
+                                trades.len()
+                            );
+                            let _ = std::fs::remove_file(&lookup_bin);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Corrupted binary cache {:?}: {}, removing and falling back to zip",
+                            lookup_bin,
+                            e
+                        );
+                        let _ = std::fs::remove_file(&lookup_bin);
+                    }
+                },
+                Err(e) => {
+                    log::warn!(
+                        "Failed to read binary cache {:?}: {}, falling back to zip",
+                        lookup_bin,
+                        e
+                    );
+                }
             }
-            trades
         }
-        Err(e) => {
-            return Err(AdapterError::ParseError(format!(
-                "Failed to open compressed file: {e}"
-            )));
+
+        if std::fs::metadata(&lookup_zip).is_ok() {
+            Ok(CacheLookup::HasZip)
+        } else {
+            Ok(CacheLookup::NeedsDownload)
+        }
+    })
+    .await
+    .map_err(|e| AdapterError::ParseError(format!("Join error reading binance cache: {e}")))??;
+
+    let downloaded_zip_body = match lookup {
+        CacheLookup::CachedTrades(trades) => return Ok(trades),
+        CacheLookup::HasZip => {
+            log::info!("Using cached {}", zip_path);
+            None
+        }
+        CacheLookup::NeedsDownload => {
+            let url = format!("https://data.binance.vision/{zip_path}");
+            log::info!("Downloading from {}", url);
+
+            let resp = limiter::HTTP_CLIENT
+                .get(&url)
+                .send()
+                .await
+                .map_err(AdapterError::FetchError)?;
+
+            if !resp.status().is_success() {
+                return Err(AdapterError::InvalidRequest(format!(
+                    "Failed to fetch from {}: {}",
+                    url,
+                    resp.status()
+                )));
+            }
+
+            Some(resp.bytes().await.map_err(AdapterError::FetchError)?)
         }
     };
 
-    if USE_BINARY_CACHE
-        && !trades.is_empty()
-        && let Err(e) = save_raw_trades_to_cache(&base_path, &ticker_info, date, &trades)
-    {
-        log::warn!("Failed to save binary cache: {e}");
-    }
+    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    tokio::task::spawn_blocking(move || -> Result<Vec<Trade>, AdapterError> {
+        if let Some(body) = downloaded_zip_body {
+            let temp_zip_path =
+                base_zip_path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+            std::fs::write(&temp_zip_path, &body).map_err(|e| {
+                AdapterError::ParseError(format!(
+                    "Failed to write zip file: {e}, {base_zip_path:?}"
+                ))
+            })?;
+            if base_zip_path.exists() {
+                let _ = std::fs::remove_file(&base_zip_path);
+            }
+            if let Err(e) = std::fs::rename(&temp_zip_path, &base_zip_path) {
+                log::warn!("Failed to rename {temp_zip_path:?} to {base_zip_path:?}: {e}");
+            }
+        }
 
-    let intraday_path = intraday_raw_trade_bin_path(&base_path, &ticker_info, date);
-    if intraday_path.exists() {
-        let _ = std::fs::remove_file(&intraday_path);
-    }
+        let trades = match std::fs::File::open(&base_zip_path) {
+            Ok(file) => {
+                let mut archive = zip::ZipArchive::new(file)
+                    .map_err(|e| AdapterError::ParseError(format!("Failed to unzip file: {e}")))?;
 
-    Ok(trades)
+                let mut trades = Vec::new();
+                for i in 0..archive.len() {
+                    let csv_file = archive.by_index(i).map_err(|e| {
+                        AdapterError::ParseError(format!("Failed to read csv: {e}"))
+                    })?;
+
+                    let mut csv_reader = ReaderBuilder::new()
+                        .has_headers(false)
+                        .flexible(true)
+                        .from_reader(BufReader::new(csv_file));
+
+                    trades.extend(csv_reader.records().filter_map(|record| {
+                        record.ok().and_then(|rec| {
+                            parse_binance_csv_record(&rec, &ticker_info, size_in_quote_ccy)
+                        })
+                    }));
+                }
+                trades
+            }
+            Err(e) => {
+                return Err(AdapterError::ParseError(format!(
+                    "Failed to open compressed file: {e}"
+                )));
+            }
+        };
+
+        if USE_BINARY_CACHE
+            && !trades.is_empty()
+            && let Err(e) = save_raw_trades_to_cache(&base_path, &ticker_info, date, &trades)
+        {
+            log::warn!("Failed to save binary cache: {e}");
+        }
+
+        let intraday_path = intraday_raw_trade_bin_path(&base_path, &ticker_info, date);
+        if intraday_path.exists() {
+            let _ = std::fs::remove_file(&intraday_path);
+        }
+
+        Ok(trades)
+    })
+    .await
+    .map_err(|e| AdapterError::ParseError(format!("Join error parsing binance trades: {e}")))?
 }
 
 // === Funding Rate API ===

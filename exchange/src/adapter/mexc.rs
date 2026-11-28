@@ -1123,9 +1123,8 @@ pub async fn fetch_trades(
         .succ_opt()
         .unwrap_or(from_date)
         .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis() as u64;
+        .map(|dt| dt.and_utc().timestamp_millis() as u64)
+        .unwrap_or(from_time.saturating_add(86_400_000));
 
     let _ = ticker_info;
     Ok((Vec::new(), next_day_start))
