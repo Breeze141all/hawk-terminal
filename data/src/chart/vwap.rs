@@ -14,6 +14,21 @@ pub enum VwapPeriod {
     Session(i64),
 }
 
+impl VwapPeriod {
+    pub const ALL: [Self; 3] = [Self::Daily, Self::Weekly, Self::Monthly];
+}
+
+impl std::fmt::Display for VwapPeriod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Daily => write!(f, "Daily (00:00 UTC)"),
+            Self::Weekly => write!(f, "Weekly (Mon 00:00 UTC)"),
+            Self::Monthly => write!(f, "Monthly (1st 00:00 UTC)"),
+            Self::Session(_) => write!(f, "Session"),
+        }
+    }
+}
+
 /// Trait abstracting candle input for VWAP calculation.
 pub trait VwapCandle {
     fn time_ms(&self) -> i64;

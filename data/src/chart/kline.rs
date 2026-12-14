@@ -820,9 +820,9 @@ impl ClusterKind {
 
     pub fn min_footprint_width(self) -> f32 {
         match self {
-            ClusterKind::VolumeProfile | ClusterKind::DeltaProfile => 50.0,
-            ClusterKind::BidAsk => 80.0,
-            ClusterKind::Table => 100.0,
+            ClusterKind::VolumeProfile | ClusterKind::DeltaProfile => 25.0,
+            ClusterKind::BidAsk => 40.0,
+            ClusterKind::Table => 50.0,
         }
     }
 }
@@ -1032,10 +1032,313 @@ impl std::fmt::Display for DepthImbalanceBand {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum OpenInterestMode {
+    #[default]
+    Absolute,
+    Delta,
+}
+
+impl OpenInterestMode {
+    pub const ALL: [Self; 2] = [Self::Absolute, Self::Delta];
+}
+
+impl std::fmt::Display for OpenInterestMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absolute => write!(f, "Absolute OI"),
+            Self::Delta => write!(f, "OI Delta (ΔOI)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum NetOiHistoryDepth {
+    #[default]
+    Auto,
+    Days7,
+    Days21,
+    Days90,
+    Days365,
+    Days730,
+}
+
+impl NetOiHistoryDepth {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Days7,
+        Self::Days21,
+        Self::Days90,
+        Self::Days365,
+        Self::Days730,
+    ];
+
+    pub fn to_days(self) -> Option<u16> {
+        match self {
+            Self::Auto => None,
+            Self::Days7 => Some(7),
+            Self::Days21 => Some(21),
+            Self::Days90 => Some(90),
+            Self::Days365 => Some(365),
+            Self::Days730 => Some(730),
+        }
+    }
+}
+
+impl std::fmt::Display for NetOiHistoryDepth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => write!(f, "Auto (Timeframe)"),
+            Self::Days7 => write!(f, "7 Days (1 Week)"),
+            Self::Days21 => write!(f, "21 Days (3 Weeks)"),
+            Self::Days90 => write!(f, "90 Days (3 Months)"),
+            Self::Days365 => write!(f, "365 Days (1 Year)"),
+            Self::Days730 => write!(f, "730 Days (2 Years)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum CvdDivergenceMode {
+    #[default]
+    Spread,
+    SpotOnly,
+    PerpOnly,
+}
+
+impl CvdDivergenceMode {
+    pub const ALL: [Self; 3] = [Self::Spread, Self::SpotOnly, Self::PerpOnly];
+}
+
+impl std::fmt::Display for CvdDivergenceMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spread => write!(f, "Spread (Spot - Perp)"),
+            Self::SpotOnly => write!(f, "Spot CVD Only"),
+            Self::PerpOnly => write!(f, "Perp CVD Only"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum CvdMarketScope {
+    #[default]
+    Chart,
+    Spot,
+    Futures,
+    Combined,
+    Dual,
+}
+
+impl CvdMarketScope {
+    pub const ALL: [Self; 5] = [
+        Self::Chart,
+        Self::Spot,
+        Self::Futures,
+        Self::Combined,
+        Self::Dual,
+    ];
+}
+
+impl std::fmt::Display for CvdMarketScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Chart => write!(f, "Chart Market (Current)"),
+            Self::Spot => write!(f, "Spot Only"),
+            Self::Futures => write!(f, "Futures / Perps Only"),
+            Self::Combined => write!(f, "Combined (Spot + Futures)"),
+            Self::Dual => write!(f, "Dual (Spot & Futures)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum CvdExchangeSource {
+    #[default]
+    Chart,
+    Binance,
+    Bybit,
+    Okex,
+    Coinbase,
+    Aggregated,
+}
+
+impl CvdExchangeSource {
+    pub const ALL: [Self; 6] = [
+        Self::Chart,
+        Self::Binance,
+        Self::Bybit,
+        Self::Okex,
+        Self::Coinbase,
+        Self::Aggregated,
+    ];
+}
+
+impl std::fmt::Display for CvdExchangeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Chart => write!(f, "Chart Exchange"),
+            Self::Binance => write!(f, "Binance"),
+            Self::Bybit => write!(f, "Bybit"),
+            Self::Okex => write!(f, "OKX"),
+            Self::Coinbase => write!(f, "Coinbase"),
+            Self::Aggregated => write!(f, "Aggregated (All Venues)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum CvdResetPeriod {
+    #[default]
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl CvdResetPeriod {
+    pub const ALL: [Self; 4] = [Self::None, Self::Daily, Self::Weekly, Self::Monthly];
+}
+
+impl std::fmt::Display for CvdResetPeriod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "Continuous (No Reset)"),
+            Self::Daily => write!(f, "Daily Session (00:00 UTC)"),
+            Self::Weekly => write!(f, "Weekly Session (Mon 00:00 UTC)"),
+            Self::Monthly => write!(f, "Monthly Session (1st 00:00 UTC)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum CvdStyle {
+    #[default]
+    Line,
+    Area,
+    Histogram,
+}
+
+impl CvdStyle {
+    pub const ALL: [Self; 3] = [Self::Line, Self::Area, Self::Histogram];
+}
+
+impl std::fmt::Display for CvdStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Line => write!(f, "Line"),
+            Self::Area => write!(f, "Area Fill"),
+            Self::Histogram => write!(f, "Delta Histogram"),
+        }
+    }
+}
+
+const fn default_auto_color() -> TpoElementColor {
+    TpoElementColor::Auto
+}
+
+const fn default_volume_up_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_volume_down_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_volume_overlay_height() -> u8 {
+    20
+}
+
+const fn default_volume_overlay_opacity() -> f32 {
+    0.40
+}
+
+const fn default_open_interest_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_market_pulse_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_market_pulse_threshold_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_net_oi_long_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_net_oi_short_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_vpin_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_vpin_threshold_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_vwap_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_tpo_poc_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_tpo_ib_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_cvd_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_bid_ask_bull_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_bid_ask_bear_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_cvd_divergence_color() -> TpoElementColor {
+    default_auto_color()
+}
+
+const fn default_market_pulse_lookback() -> u32 {
+    23
+}
+
+const fn default_market_pulse_threshold() -> f32 {
+    88.86
+}
+
+const fn default_vpin_num_buckets() -> u32 {
+    20
+}
+
+const fn default_vpin_threshold() -> f32 {
+    0.40
+}
+
+const fn default_vpin_ema_periods() -> u32 {
+    5
+}
+
+const fn default_bid_ask_threshold() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default)]
     pub position_flow_colors: PositionFlowColors,
+    #[serde(default = "default_true")]
+    pub position_flow_show_tooltip: bool,
     #[serde(default)]
     pub rolling_vwap_colors: RollingVwapColors,
     #[serde(default = "default_rolling_vwap_hours")]
@@ -1050,6 +1353,8 @@ pub struct Config {
     pub rolling_vwap_show_365d: bool,
     #[serde(default = "default_false")]
     pub rolling_vwap_show_panel: bool,
+    #[serde(default = "default_true")]
+    pub rolling_vwap_show_tooltip: bool,
     #[serde(default = "default_true")]
     pub liq_show_bands: bool,
     #[serde(default = "default_true")]
@@ -1071,6 +1376,151 @@ pub struct Config {
     /// plotting each snapshot.
     #[serde(default = "default_false")]
     pub depth_imbalance_twap: bool,
+    #[serde(default = "default_true")]
+    pub depth_imbalance_show_tooltip: bool,
+    // Volume settings
+    #[serde(default = "default_false")]
+    pub volume_show_overlay: bool,
+    #[serde(default = "default_true")]
+    pub volume_show_panel: bool,
+    #[serde(default = "default_volume_overlay_height")]
+    pub volume_overlay_height_pct: u8,
+    #[serde(default = "default_volume_overlay_opacity")]
+    pub volume_overlay_opacity: f32,
+    #[serde(default = "default_true")]
+    pub volume_show_tooltip: bool,
+    #[serde(default = "default_true")]
+    pub volume_show_delta: bool,
+    #[serde(default = "default_volume_up_color")]
+    pub volume_up_color: TpoElementColor,
+    #[serde(default = "default_volume_down_color")]
+    pub volume_down_color: TpoElementColor,
+    // Bar Analysis settings
+    #[serde(default = "default_true")]
+    pub bar_analysis_show_buy_sell: bool,
+    #[serde(default = "default_true")]
+    pub bar_analysis_show_volume: bool,
+    #[serde(default = "default_true")]
+    pub bar_analysis_show_delta: bool,
+    #[serde(default = "default_true")]
+    pub bar_analysis_show_delta_pct: bool,
+    // Open Interest settings
+    #[serde(default = "default_false")]
+    pub open_interest_show_overlay: bool,
+    #[serde(default = "default_true")]
+    pub open_interest_show_panel: bool,
+    #[serde(default = "default_true")]
+    pub open_interest_show_tooltip: bool,
+    #[serde(default)]
+    pub open_interest_mode: OpenInterestMode,
+    #[serde(default = "default_open_interest_color")]
+    pub open_interest_color: TpoElementColor,
+    #[serde(default = "default_true")]
+    pub open_interest_show_points: bool,
+    // Market Pulse settings
+    #[serde(default = "default_true")]
+    pub market_pulse_show_tooltip: bool,
+    #[serde(default = "default_market_pulse_lookback")]
+    pub market_pulse_lookback: u32,
+    #[serde(default = "default_market_pulse_threshold")]
+    pub market_pulse_threshold: f32,
+    #[serde(default = "default_market_pulse_color")]
+    pub market_pulse_color: TpoElementColor,
+    #[serde(default = "default_market_pulse_threshold_color")]
+    pub market_pulse_threshold_color: TpoElementColor,
+    // Net OI settings
+    #[serde(default = "default_true")]
+    pub net_oi_show_tooltip: bool,
+    #[serde(default)]
+    pub net_oi_depth: NetOiHistoryDepth,
+    #[serde(default = "default_net_oi_long_color")]
+    pub net_oi_long_color: TpoElementColor,
+    #[serde(default = "default_net_oi_short_color")]
+    pub net_oi_short_color: TpoElementColor,
+    // VPIN settings
+    #[serde(default = "default_true")]
+    pub vpin_show_tooltip: bool,
+    #[serde(default = "default_vpin_num_buckets")]
+    pub vpin_num_buckets: u32,
+    #[serde(default = "default_vpin_threshold")]
+    pub vpin_threshold: f32,
+    #[serde(default = "default_vpin_ema_periods")]
+    pub vpin_ema_periods: u32,
+    #[serde(default = "default_true")]
+    pub vpin_auto_calibrate: bool,
+    #[serde(default = "default_vpin_color")]
+    pub vpin_color: TpoElementColor,
+    #[serde(default = "default_vpin_threshold_color")]
+    pub vpin_threshold_color: TpoElementColor,
+    // VWAP settings
+    #[serde(default = "default_false")]
+    pub vwap_show_panel: bool,
+    #[serde(default = "default_true")]
+    pub vwap_show_tooltip: bool,
+    #[serde(default)]
+    pub vwap_period: crate::chart::vwap::VwapPeriod,
+    #[serde(default = "default_vwap_color")]
+    pub vwap_color: TpoElementColor,
+    #[serde(default = "default_true")]
+    pub vwap_show_points: bool,
+    // TPO settings
+    #[serde(default = "default_true")]
+    pub tpo_show_poc: bool,
+    #[serde(default = "default_true")]
+    pub tpo_show_ib: bool,
+    #[serde(default = "default_tpo_poc_color")]
+    pub tpo_poc_color: TpoElementColor,
+    #[serde(default = "default_tpo_ib_color")]
+    pub tpo_ib_color: TpoElementColor,
+    // CVD settings
+    #[serde(default = "default_false")]
+    pub cvd_show_overlay: bool,
+    #[serde(default = "default_true")]
+    pub cvd_show_panel: bool,
+    #[serde(default = "default_true")]
+    pub cvd_show_tooltip: bool,
+    #[serde(default)]
+    pub cvd_market_scope: CvdMarketScope,
+    #[serde(default)]
+    pub cvd_exchange_source: CvdExchangeSource,
+    #[serde(default)]
+    pub cvd_reset_period: CvdResetPeriod,
+    #[serde(default)]
+    pub cvd_style: CvdStyle,
+    #[serde(default = "default_false")]
+    pub cvd_reset_daily: bool,
+    #[serde(default = "default_cvd_color")]
+    pub cvd_color: TpoElementColor,
+    #[serde(default = "default_auto_color")]
+    pub cvd_secondary_color: TpoElementColor,
+    #[serde(default = "default_true")]
+    pub cvd_show_points: bool,
+    #[serde(default = "default_true")]
+    pub cvd_show_zero_line: bool,
+    // Bid/Ask Ratio settings
+    #[serde(default = "default_true")]
+    pub bid_ask_ratio_show_tooltip: bool,
+    #[serde(default = "default_bid_ask_threshold")]
+    pub bid_ask_threshold: f32,
+    #[serde(default = "default_bid_ask_bull_color")]
+    pub bid_ask_bull_color: TpoElementColor,
+    #[serde(default = "default_bid_ask_bear_color")]
+    pub bid_ask_bear_color: TpoElementColor,
+    // CVD Divergence settings
+    #[serde(default = "default_true")]
+    pub cvd_divergence_show_overlay: bool,
+    #[serde(default = "default_true")]
+    pub cvd_divergence_show_panel: bool,
+    #[serde(default = "default_false")]
+    pub cvd_divergence_overlay_line: bool,
+    #[serde(default = "default_true")]
+    pub cvd_divergence_show_tooltip: bool,
+    #[serde(default)]
+    pub cvd_divergence_mode: CvdDivergenceMode,
+    #[serde(default = "default_cvd_divergence_color")]
+    pub cvd_divergence_color: TpoElementColor,
+    #[serde(default = "default_true")]
+    pub cvd_divergence_show_points: bool,
 }
 
 static USER_DEFAULT_CONFIG: std::sync::LazyLock<std::sync::RwLock<Option<Config>>> =
@@ -1090,6 +1540,7 @@ impl Config {
     pub fn factory_default() -> Self {
         Self {
             position_flow_colors: PositionFlowColors::default(),
+            position_flow_show_tooltip: true,
             rolling_vwap_colors: RollingVwapColors::default(),
             rolling_vwap_window_hours: default_rolling_vwap_hours(),
             rolling_vwap_show_7d: true,
@@ -1097,6 +1548,7 @@ impl Config {
             rolling_vwap_show_90d: true,
             rolling_vwap_show_365d: true,
             rolling_vwap_show_panel: false,
+            rolling_vwap_show_tooltip: true,
             liq_show_bands: true,
             liq_show_histogram: true,
             liq_weight_by_oi: false,
@@ -1106,6 +1558,73 @@ impl Config {
             data_labels_always_visible: false,
             depth_imbalance_band: DepthImbalanceBand::TwoPercent,
             depth_imbalance_twap: false,
+            depth_imbalance_show_tooltip: true,
+            volume_show_overlay: false,
+            volume_show_panel: true,
+            volume_overlay_height_pct: default_volume_overlay_height(),
+            volume_overlay_opacity: default_volume_overlay_opacity(),
+            volume_show_tooltip: true,
+            volume_show_delta: true,
+            volume_up_color: default_volume_up_color(),
+            volume_down_color: default_volume_down_color(),
+            bar_analysis_show_buy_sell: true,
+            bar_analysis_show_volume: true,
+            bar_analysis_show_delta: true,
+            bar_analysis_show_delta_pct: true,
+            open_interest_show_overlay: false,
+            open_interest_show_panel: true,
+            open_interest_show_tooltip: true,
+            open_interest_mode: OpenInterestMode::Absolute,
+            open_interest_color: default_open_interest_color(),
+            open_interest_show_points: true,
+            market_pulse_show_tooltip: true,
+            market_pulse_lookback: default_market_pulse_lookback(),
+            market_pulse_threshold: default_market_pulse_threshold(),
+            market_pulse_color: default_market_pulse_color(),
+            market_pulse_threshold_color: default_market_pulse_threshold_color(),
+            net_oi_show_tooltip: true,
+            net_oi_depth: NetOiHistoryDepth::Auto,
+            net_oi_long_color: default_net_oi_long_color(),
+            net_oi_short_color: default_net_oi_short_color(),
+            vpin_show_tooltip: true,
+            vpin_num_buckets: default_vpin_num_buckets(),
+            vpin_threshold: default_vpin_threshold(),
+            vpin_ema_periods: default_vpin_ema_periods(),
+            vpin_auto_calibrate: true,
+            vpin_color: default_vpin_color(),
+            vpin_threshold_color: default_vpin_threshold_color(),
+            vwap_show_panel: false,
+            vwap_show_tooltip: true,
+            vwap_period: crate::chart::vwap::VwapPeriod::Daily,
+            vwap_color: default_vwap_color(),
+            vwap_show_points: true,
+            tpo_show_poc: true,
+            tpo_show_ib: true,
+            tpo_poc_color: default_tpo_poc_color(),
+            tpo_ib_color: default_tpo_ib_color(),
+            cvd_show_overlay: false,
+            cvd_show_panel: true,
+            cvd_show_tooltip: true,
+            cvd_market_scope: CvdMarketScope::Chart,
+            cvd_exchange_source: CvdExchangeSource::Chart,
+            cvd_reset_period: CvdResetPeriod::None,
+            cvd_style: CvdStyle::Line,
+            cvd_reset_daily: false,
+            cvd_color: default_cvd_color(),
+            cvd_secondary_color: default_auto_color(),
+            cvd_show_points: true,
+            cvd_show_zero_line: true,
+            bid_ask_ratio_show_tooltip: true,
+            bid_ask_threshold: default_bid_ask_threshold(),
+            bid_ask_bull_color: default_bid_ask_bull_color(),
+            bid_ask_bear_color: default_bid_ask_bear_color(),
+            cvd_divergence_show_overlay: true,
+            cvd_divergence_show_panel: true,
+            cvd_divergence_overlay_line: false,
+            cvd_divergence_show_tooltip: true,
+            cvd_divergence_mode: CvdDivergenceMode::Spread,
+            cvd_divergence_color: default_cvd_divergence_color(),
+            cvd_divergence_show_points: true,
         }
     }
 }
@@ -2458,7 +2977,7 @@ mod tests {
         assert_eq!(ClusterKind::ALL.len(), 4);
         assert!(ClusterKind::ALL.contains(&ClusterKind::Table));
         assert_eq!(ClusterKind::Table.to_string(), "Table");
-        assert_eq!(ClusterKind::Table.min_footprint_width(), 100.0);
+        assert_eq!(ClusterKind::Table.min_footprint_width(), 50.0);
 
         let kline = Kline {
             time: 1_700_000_000,

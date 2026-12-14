@@ -584,3 +584,107 @@ fn test_host_multi_indicator_coexistence() {
     assert!(host.output_value_for(id_bb, "value", 300).is_some());
     assert!(host.output_value_for(id_ma, "value", 300).is_some());
 }
+
+#[test]
+fn test_indicator_instance_attachment_override_and_serde() {
+    use super::IndicatorAttachmentMode;
+    ensure_catalog();
+    let rsi_id = IndicatorId::new("core.rsi").unwrap();
+    let rsi_def_mode = rsi_id.definition().attachment_mode;
+    assert_eq!(rsi_def_mode, IndicatorAttachmentMode::Panel);
+
+    let mut instances = IndicatorInstanceStore::default();
+    let inst_id = instances.create(rsi_id.clone());
+    let inst = instances.get(inst_id).unwrap();
+
+    // Default: no override, matches definition (Panel)
+    assert_eq!(inst.attachment_override, None);
+    assert_eq!(
+        inst.effective_attachment_mode(),
+        IndicatorAttachmentMode::Panel
+    );
+
+    // Override to Overlay
+    let mut modified = inst.clone();
+    modified.attachment_override = Some(IndicatorAttachmentMode::Overlay);
+    assert_eq!(
+        modified.effective_attachment_mode(),
+        IndicatorAttachmentMode::Overlay
+    );
+
+    // Serialization & round-trip
+    let json = serde_json::to_string(&modified).unwrap();
+    let deserialized: crate::chart::kline::indicators::instance::IndicatorInstance =
+        serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        deserialized.attachment_override,
+        Some(IndicatorAttachmentMode::Overlay)
+    );
+    assert_eq!(
+        deserialized.effective_attachment_mode(),
+        IndicatorAttachmentMode::Overlay
+    );
+
+    // Backward compatibility: JSON without attachment_override deserializes with None
+    let mut json_obj: serde_json::Value = serde_json::from_str(&json).unwrap();
+    json_obj
+        .as_object_mut()
+        .unwrap()
+        .remove("attachment_override");
+    let legacy_json = serde_json::to_string(&json_obj).unwrap();
+    let legacy_inst: crate::chart::kline::indicators::instance::IndicatorInstance =
+        serde_json::from_str(&legacy_json).unwrap();
+    assert_eq!(legacy_inst.attachment_override, None);
+    assert_eq!(
+        legacy_inst.effective_attachment_mode(),
+        IndicatorAttachmentMode::Panel
+    );
+}
+
+#[test]
+fn test_kline_config_volume_and_indicator_overlay_defaults_and_serde() {
+    let cfg = crate::chart::kline::Config::factory_default();
+    assert!(!cfg.volume_show_overlay);
+    assert!(cfg.volume_show_panel);
+    assert_eq!(cfg.volume_overlay_height_pct, 20);
+    assert!((cfg.volume_overlay_opacity - 0.40).abs() < 1e-4);
+    assert!(!cfg.cvd_show_overlay);
+    assert!(cfg.cvd_show_panel);
+    assert!(!cfg.open_interest_show_overlay);
+    assert!(cfg.open_interest_show_panel);
+    assert!(!cfg.vwap_show_panel);
+    assert!(cfg.cvd_divergence_show_overlay);
+    assert!(cfg.cvd_divergence_show_panel);
+    assert!(!cfg.cvd_divergence_overlay_line);
+
+    // JSON round-trip
+    let json = serde_json::to_string(&cfg).unwrap();
+    let roundtripped: crate::chart::kline::Config = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtripped.volume_show_overlay, cfg.volume_show_overlay);
+    assert_eq!(roundtripped.volume_show_panel, cfg.volume_show_panel);
+    assert_eq!(
+        roundtripped.cvd_divergence_show_overlay,
+        cfg.cvd_divergence_show_overlay
+    );
+    assert_eq!(
+        roundtripped.cvd_divergence_show_panel,
+        cfg.cvd_divergence_show_panel
+    );
+    assert_eq!(
+        roundtripped.cvd_divergence_overlay_line,
+        cfg.cvd_divergence_overlay_line
+    );
+    assert_eq!(
+        roundtripped.volume_overlay_height_pct,
+        cfg.volume_overlay_height_pct
+    );
+
+    // Empty JSON object defaults
+    let default_from_empty: crate::chart::kline::Config = serde_json::from_str("{}").unwrap();
+    assert!(!default_from_empty.volume_show_overlay);
+    assert!(default_from_empty.volume_show_panel);
+    assert!(default_from_empty.cvd_divergence_show_overlay);
+    assert!(default_from_empty.cvd_divergence_show_panel);
+    assert!(!default_from_empty.cvd_divergence_overlay_line);
+    assert_eq!(default_from_empty.volume_overlay_height_pct, 20);
+}

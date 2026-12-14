@@ -1,7 +1,7 @@
 use super::theme::ThemeColor;
 use super::{
-    BaseSeriesSource, IndicatorColorSpec, IndicatorConfig, IndicatorHistoryRequirement,
-    IndicatorId, IndicatorOutputRef,
+    BaseSeriesSource, IndicatorAttachmentMode, IndicatorColorSpec, IndicatorConfig,
+    IndicatorHistoryRequirement, IndicatorId, IndicatorOutputRef,
 };
 use crate::chart::Basis;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -194,6 +194,8 @@ pub struct IndicatorInstance {
     pub source_bindings: BTreeMap<String, IndicatorOutputRef>,
     #[serde(default)]
     pub base_source_selections: BTreeMap<String, BaseSeriesSource>,
+    #[serde(default)]
+    pub attachment_override: Option<IndicatorAttachmentMode>,
 }
 
 impl IndicatorInstance {
@@ -206,7 +208,13 @@ impl IndicatorInstance {
             style_overrides: IndicatorStyleOverrides::default(),
             source_bindings: BTreeMap::new(),
             base_source_selections: BTreeMap::new(),
+            attachment_override: None,
         }
+    }
+
+    pub fn effective_attachment_mode(&self) -> IndicatorAttachmentMode {
+        self.attachment_override
+            .unwrap_or_else(|| self.kind.definition().attachment_mode)
     }
 
     pub fn normalized_for_basis(mut self, basis: Basis) -> Self {

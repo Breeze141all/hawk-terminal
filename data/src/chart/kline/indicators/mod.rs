@@ -23,6 +23,7 @@ use exchange::{TickerInfo, Timeframe, UnixMs};
 use indicator_engine::IndicatorFrame;
 use indicator_engine::PaneTarget;
 pub use indicator_engine::{BaseSeriesSource, IndicatorAuthor};
+use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
@@ -208,10 +209,19 @@ pub struct IndicatorSourceInput {
     pub allow_indicator: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndicatorAttachmentMode {
     Overlay,
     Panel,
+}
+
+impl Display for IndicatorAttachmentMode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IndicatorAttachmentMode::Overlay => write!(f, "Overlay on Chart"),
+            IndicatorAttachmentMode::Panel => write!(f, "Separate Panel"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
