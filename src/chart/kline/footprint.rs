@@ -693,6 +693,7 @@ pub(super) fn draw_clusters(
                             (g.buy_qty as f32, g.sell_qty as f32, g.total_qty());
 
                         if total_qty > 0.0 {
+                            let bar_h = cell_height.max(1.0 / scaling);
                             super::super::draw_volume_bar(
                                 frame,
                                 area.bars_left,
@@ -702,7 +703,7 @@ pub(super) fn draw_clusters(
                                 super::super::VolumeBarStyle {
                                     max_qty: max_cluster_qty,
                                     bar_length: area.bars_width,
-                                    thickness: cell_height,
+                                    thickness: bar_h,
                                     buy_color: palette.success.base.color,
                                     sell_color: palette.danger.base.color,
                                     alpha: bar_alpha,
@@ -760,9 +761,10 @@ pub(super) fn draw_clusters(
                                 } else {
                                     palette.danger.base.color.scale_alpha(bar_alpha)
                                 };
+                                let bar_h = cell_height.max(1.0 / scaling);
                                 frame.fill_rectangle(
-                                    Point::new(area.bars_left, y - (cell_height / 2.0)),
-                                    Size::new(bar_width, cell_height),
+                                    Point::new(area.bars_left, y - (bar_h / 2.0)),
+                                    Size::new(bar_width, bar_h),
                                     color,
                                 );
                             }
@@ -882,9 +884,10 @@ pub(super) fn draw_clusters(
                         let bar_width =
                             ((buy_qty / max_cluster_qty) * right_area_width).min(right_area_width);
                         if bar_width > 0.0 && bar_width.is_finite() {
+                            let bar_h = cell_height.max(1.0 / scaling);
                             frame.fill_rectangle(
-                                Point::new(area.bid_area_left, y - (cell_height / 2.0)),
-                                Size::new(bar_width, cell_height),
+                                Point::new(area.bid_area_left, y - (bar_h / 2.0)),
+                                Size::new(bar_width, bar_h),
                                 palette.success.base.color.scale_alpha(bar_alpha),
                             );
                         }
@@ -915,9 +918,10 @@ pub(super) fn draw_clusters(
                             ((sell_qty / max_cluster_qty) * left_area_width).min(left_area_width);
                         if bar_width > 0.0 && bar_width.is_finite() {
                             let left = (area.ask_area_right - bar_width).max(left_min_x);
+                            let bar_h = cell_height.max(1.0 / scaling);
                             frame.fill_rectangle(
-                                Point::new(left, y - (cell_height / 2.0)),
-                                Size::new(bar_width, cell_height),
+                                Point::new(left, y - (bar_h / 2.0)),
+                                Size::new(bar_width, bar_h),
                                 palette.danger.base.color.scale_alpha(bar_alpha),
                             );
                         }
@@ -1005,14 +1009,16 @@ pub(super) fn draw_clusters(
                 let y = price_to_y(price);
                 let row_top = y - (cell_height / 2.0);
 
+                let bar_h = cell_height.max(1.0 / scaling);
+
                 frame.fill_rectangle(
                     Point::new(area.table_left, row_top),
-                    Size::new(half_width, cell_height),
+                    Size::new(half_width, bar_h),
                     ImbalanceSide::Sell.volume_bg_color(sell_qty, max_cluster_qty as f64, palette),
                 );
                 frame.fill_rectangle(
                     Point::new(area.table_left + half_width, row_top),
-                    Size::new(half_width, cell_height),
+                    Size::new(half_width, bar_h),
                     ImbalanceSide::Buy.volume_bg_color(buy_qty, max_cluster_qty as f64, palette),
                 );
                 let sell_text_color = ImbalanceSide::Sell.volume_text_color(
@@ -1046,7 +1052,7 @@ pub(super) fn draw_clusters(
                             max_cluster_qty as f64,
                             Rectangle::new(
                                 Point::new(area.table_left, row_top),
-                                Size::new(half_width, cell_height),
+                                Size::new(half_width, bar_h),
                             ),
                         );
                     }
@@ -1068,53 +1074,61 @@ pub(super) fn draw_clusters(
                             max_cluster_qty as f64,
                             Rectangle::new(
                                 Point::new(area.table_left + half_width, row_top),
-                                Size::new(half_width, cell_height),
+                                Size::new(half_width, bar_h),
                             ),
                         );
                     }
                 }
 
-                frame.fill_rectangle(
-                    Point::new(area.table_left, row_top),
-                    Size::new(table_width, cell_border),
-                    grid_color,
-                );
-                frame.fill_rectangle(
-                    Point::new(area.table_left, row_top + cell_height - cell_border),
-                    Size::new(table_width, cell_border),
-                    grid_color,
-                );
-                frame.fill_rectangle(
-                    Point::new(area.table_left, row_top),
-                    Size::new(cell_border, cell_height),
-                    grid_color,
-                );
-                frame.fill_rectangle(
-                    Point::new(area.table_left + half_width, row_top),
-                    Size::new(cell_border, cell_height),
-                    grid_color,
-                );
-                frame.fill_rectangle(
-                    Point::new(area.table_right - cell_border, row_top),
-                    Size::new(cell_border, cell_height),
-                    grid_color,
-                );
+                if half_width >= 4.0 {
+                    frame.fill_rectangle(
+                        Point::new(area.table_left, row_top),
+                        Size::new(table_width, cell_border),
+                        grid_color,
+                    );
+                    frame.fill_rectangle(
+                        Point::new(area.table_left, row_top + cell_height - cell_border),
+                        Size::new(table_width, cell_border),
+                        grid_color,
+                    );
+                    frame.fill_rectangle(
+                        Point::new(area.table_left, row_top),
+                        Size::new(cell_border, cell_height),
+                        grid_color,
+                    );
+                    frame.fill_rectangle(
+                        Point::new(area.table_left + half_width, row_top),
+                        Size::new(cell_border, cell_height),
+                        grid_color,
+                    );
+                    frame.fill_rectangle(
+                        Point::new(area.table_right - cell_border, row_top),
+                        Size::new(cell_border, cell_height),
+                        grid_color,
+                    );
+                }
 
                 if show_text {
+                    let sell_str = abbr_large_numbers(g.sell_qty as f32);
+                    let buy_str = abbr_large_numbers(g.buy_qty as f32);
+                    let max_len = sell_str.len().max(buy_str.len()).max(1) as f32;
+                    let max_char_w = ((half_width - 4.0).max(1.0) * 0.90) / max_len;
+                    let fit_size = text_size.min(max_char_w / 0.60);
+
                     draw_cluster_text(
                         frame,
-                        &abbr_large_numbers(g.sell_qty as f32),
+                        &sell_str,
                         Point::new(area.table_left + half_width - 3.0, y),
-                        text_size,
+                        fit_size,
                         sell_text_color,
                         Alignment::End,
                         Alignment::Center,
                     );
                     draw_cluster_text(
                         frame,
-                        &abbr_large_numbers(g.buy_qty as f32),
+                        &buy_str,
                         Point::new(area.table_left + half_width + 3.0, y),
-                        text_size,
+                        fit_size,
                         buy_text_color,
                         Alignment::Start,
                         Alignment::Center,
@@ -1182,7 +1196,10 @@ pub(super) fn draw_clusters(
         );
     }
 
-    if show_footprint_summary && let Some(summary) = FootprintSummary::from_trades(footprint) {
+    if show_footprint_summary
+        && (cell_width * scaling) >= 25.0
+        && let Some(summary) = FootprintSummary::from_trades(footprint)
+    {
         let summary_layout = FootprintSummaryLayout::new(cell_height, scaling);
         let summary_x = match cluster_kind {
             ClusterKind::Table => {
@@ -1635,11 +1652,12 @@ pub(super) fn draw_imbalance_markers(
 impl ContentGaps {
     pub(super) fn from_view(candle_width: f32, scaling: f32) -> Self {
         let px = |p: f32| p / scaling;
-        let base = (candle_width * 0.2).max(px(2.0));
+        let base = (candle_width * 0.25).min(px(2.0));
+        let m_to_b = (candle_width * 0.25).min(px(2.0));
         Self {
             marker_to_candle: base,
             candle_to_cluster: base,
-            marker_to_bars: px(2.0),
+            marker_to_bars: m_to_b,
         }
     }
 }
@@ -1765,9 +1783,9 @@ pub(super) fn lod_level(
     cell_height_unscaled: f32,
     min_w: f32,
 ) -> LodLevel {
-    if cell_width_unscaled < 35.0 {
+    if cell_width_unscaled < 1.8 {
         LodLevel::Candle
-    } else if cell_width_unscaled >= min_w && cell_height_unscaled >= 10.0 {
+    } else if cell_width_unscaled >= min_w && cell_height_unscaled >= 4.0 {
         LodLevel::Full
     } else {
         LodLevel::Heatmap
