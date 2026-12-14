@@ -56,6 +56,11 @@ impl State {
                     }
                 }
             }
+            Event::SetScriptedIndicatorAttachment(id, mode) => {
+                if let Content::Kline { chart: Some(c), .. } = &mut self.content {
+                    c.set_scripted_indicator_attachment(id, Some(mode));
+                }
+            }
             Event::IndicatorSearchChanged(query) => {
                 self.indicator_search_query = query;
             }

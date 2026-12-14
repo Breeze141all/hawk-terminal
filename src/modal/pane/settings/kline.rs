@@ -25,6 +25,7 @@ pub fn kline_cfg_view<'a>(
     pane: pane_grid::Pane,
     basis: data::chart::Basis,
     indicators: &'a [KlineIndicator],
+    indicator_instances: Option<&'a data::chart::kline::indicators::IndicatorInstanceStore>,
     expanded_indicator: Option<KlineIndicator>,
     selected_category: SettingsCategory,
     history_lookback_input: &'a str,
@@ -59,14 +60,18 @@ pub fn kline_cfg_view<'a>(
             let content: Element<'a, Message> = match active_category {
                 SettingsCategory::General => general_content.into(),
                 SettingsCategory::Drawings => drawing_tools_section(cfg, pane),
-                SettingsCategory::Indicators => {
-                    indicator_settings_section(cfg, pane, indicators, expanded_indicator)
-                        .unwrap_or_else(|| {
-                            container(text("No configurable indicators enabled (Position Flow, Rolling VWAP, Liquidation Heatmap, Depth Imbalance).").size(13))
-                                .padding(8)
-                                .into()
-                        })
-                }
+                SettingsCategory::Indicators => indicator_settings_section(
+                    cfg,
+                    pane,
+                    indicators,
+                    indicator_instances,
+                    expanded_indicator,
+                )
+                .unwrap_or_else(|| {
+                    container(text("No indicators enabled on this chart.").size(13))
+                        .padding(8)
+                        .into()
+                }),
                 _ => general_content.into(),
             };
 
@@ -581,21 +586,19 @@ pub fn kline_cfg_view<'a>(
             };
 
             let content: Element<'a, Message> = match active_category {
-                SettingsCategory::General => {
-                    column![
-                        period_row,
-                        step_row,
-                        clusters_row,
-                        c_candles,
-                        c_letters,
-                        c_va,
-                        c_poc_box,
-                        c_ib_box,
-                        c_sp_box,
-                    ]
-                    .spacing(10)
-                    .into()
-                }
+                SettingsCategory::General => column![
+                    period_row,
+                    step_row,
+                    clusters_row,
+                    c_candles,
+                    c_letters,
+                    c_va,
+                    c_poc_box,
+                    c_ib_box,
+                    c_sp_box,
+                ]
+                .spacing(10)
+                .into(),
                 SettingsCategory::Colors => {
                     let mut col = column![scheme_row].spacing(10);
                     if let Some(custom_rgb) = custom_rgb_rows {
@@ -613,14 +616,18 @@ pub fn kline_cfg_view<'a>(
                     col.into()
                 }
                 SettingsCategory::Drawings => drawing_tools_section(cfg, pane),
-                SettingsCategory::Indicators => {
-                    indicator_settings_section(cfg, pane, indicators, expanded_indicator)
-                        .unwrap_or_else(|| {
-                            container(text("No configurable indicators enabled (Position Flow, Rolling VWAP, Liquidation Heatmap, Depth Imbalance).").size(13))
-                                .padding(8)
-                                .into()
-                        })
-                }
+                SettingsCategory::Indicators => indicator_settings_section(
+                    cfg,
+                    pane,
+                    indicators,
+                    indicator_instances,
+                    expanded_indicator,
+                )
+                .unwrap_or_else(|| {
+                    container(text("No indicators enabled on this chart.").size(13))
+                        .padding(8)
+                        .into()
+                }),
                 _ => drawing_tools_section(cfg, pane),
             };
 
@@ -817,38 +824,38 @@ pub fn kline_cfg_view<'a>(
             };
 
             let content: Element<'a, Message> = match active_category {
-                SettingsCategory::General => {
-                    column![
-                        column![text("Cluster type").size(14), cluster_picklist].spacing(8),
-                        column![text("Cluster scaling").size(14), scaling].spacing(8),
-                        lookback_section,
-                    ]
-                    .spacing(12)
-                    .into()
-                }
+                SettingsCategory::General => column![
+                    column![text("Cluster type").size(14), cluster_picklist].spacing(8),
+                    column![text("Cluster scaling").size(14), scaling].spacing(8),
+                    lookback_section,
+                ]
+                .spacing(12)
+                .into(),
                 SettingsCategory::Aggregation => aggregation_section.into(),
-                SettingsCategory::Studies => {
+                SettingsCategory::Studies => column![
+                    column![text("Studies").size(14), study_cfg].spacing(8),
                     column![
-                        column![text("Studies").size(14), study_cfg].spacing(8),
-                        column![
-                            text("Panels & Overlays").size(14),
-                            bottom_volume_checkbox,
-                            volume_panel_checkbox,
-                        ]
-                        .spacing(8),
+                        text("Panels & Overlays").size(14),
+                        bottom_volume_checkbox,
+                        volume_panel_checkbox,
                     ]
-                    .spacing(12)
-                    .into()
-                }
+                    .spacing(8),
+                ]
+                .spacing(12)
+                .into(),
                 SettingsCategory::Drawings => drawing_tools_section(cfg, pane),
-                SettingsCategory::Indicators => {
-                    indicator_settings_section(cfg, pane, indicators, expanded_indicator)
-                        .unwrap_or_else(|| {
-                            container(text("No configurable indicators enabled (Position Flow, Rolling VWAP, Liquidation Heatmap, Depth Imbalance).").size(13))
-                                .padding(8)
-                                .into()
-                        })
-                }
+                SettingsCategory::Indicators => indicator_settings_section(
+                    cfg,
+                    pane,
+                    indicators,
+                    indicator_instances,
+                    expanded_indicator,
+                )
+                .unwrap_or_else(|| {
+                    container(text("No indicators enabled on this chart.").size(13))
+                        .padding(8)
+                        .into()
+                }),
                 _ => drawing_tools_section(cfg, pane),
             };
 

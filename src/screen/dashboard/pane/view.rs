@@ -632,6 +632,7 @@ impl State {
                             id,
                             chart.basis(),
                             indicators,
+                            Some(&chart.indicator_instances),
                             chart.expanded_indicator,
                             self.settings_category,
                             lookback_input,

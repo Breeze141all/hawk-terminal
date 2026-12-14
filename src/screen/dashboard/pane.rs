@@ -128,6 +128,10 @@ pub enum Event {
     PanelInteraction(super::panel::Message),
     ToggleIndicator(UiIndicator),
     ToggleScriptedIndicator(data::chart::kline::indicators::IndicatorId),
+    SetScriptedIndicatorAttachment(
+        data::chart::kline::indicators::IndicatorInstanceId,
+        data::chart::kline::indicators::IndicatorAttachmentMode,
+    ),
     IndicatorSearchChanged(String),
     ToggleIndicatorSettings(KlineIndicator),
     DeleteNotification(usize),

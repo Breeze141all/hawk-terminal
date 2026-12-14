@@ -8,7 +8,7 @@ use data::chart::kline::indicators::{
 };
 use exchange::adapter::MarketKind;
 use iced::{
-    Alignment, Element, Length,
+    Alignment, Element, Length, padding,
     widget::{
         button, column, container, pane_grid, row, scrollable, space, text, text_input,
         tooltip::Position as TooltipPosition,
@@ -142,6 +142,8 @@ pub struct AvailableIndicator {
     pub name: String,
     pub unavailable_reason: Option<&'static str>,
     pub active_count: usize,
+    pub active_instance_id: Option<data::chart::kline::indicators::IndicatorInstanceId>,
+    pub effective_mode: Option<data::chart::kline::indicators::IndicatorAttachmentMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,18 +191,27 @@ pub fn view<'a>(
                 None
             };
 
+            let active_inst = chart
+                .indicator_instances
+                .instances()
+                .iter()
+                .find(|inst| inst.kind == indicator);
             let active_count = chart
                 .indicator_instances
                 .instances()
                 .iter()
                 .filter(|inst| inst.kind == indicator)
                 .count();
+            let active_instance_id = active_inst.map(|inst| inst.id);
+            let effective_mode = active_inst.map(|inst| inst.effective_attachment_mode());
 
             AvailableIndicator {
                 indicator,
                 name,
                 unavailable_reason,
                 active_count,
+                active_instance_id,
+                effective_mode,
             }
         })
         .filter(|a| state.matches_query(&a.name) || state.matches_query(a.indicator.as_str()))
@@ -302,36 +313,63 @@ fn builtin_row<'a>(pane: pane_grid::Pane, b: AvailableBuiltin) -> Element<'a, Pa
 
 fn scripted_row<'a>(pane: pane_grid::Pane, ind: AvailableIndicator) -> Element<'a, PaneMessage> {
     let is_active = ind.active_count > 0;
-    let mut content = row![text(ind.name).size(13), space::horizontal(),];
+    let is_available = ind.unavailable_reason.is_none();
 
-    if ind.active_count > 0 {
-        let badge_text = if ind.active_count > 1 {
-            format!("x{}", ind.active_count)
-        } else {
-            String::new()
-        };
-        let mut right = row![].spacing(4).align_y(Alignment::Center);
-        if !badge_text.is_empty() {
-            right = right.push(text(badge_text).size(11));
-        }
-        right = right.push(container(icon_text(Icon::Checkmark, 12)));
-        content = content.push(right);
+    let mut left_content = row![text(ind.name).size(13)].align_y(Alignment::Center);
+    if ind.active_count > 1 {
+        left_content = left_content.push(space::horizontal());
+        left_content = left_content.push(text(format!("x{}", ind.active_count)).size(11));
     }
 
-    let is_available = ind.unavailable_reason.is_none();
-    let btn = button(content.align_y(Alignment::Center).width(Length::Fill))
+    let main_btn = button(left_content.width(Length::Fill))
         .width(Length::Fill)
         .style(move |theme, status| style::button::modifier(theme, status, is_active));
 
-    if is_available {
-        let btn = btn.on_press(PaneMessage::PaneEvent(
-            pane,
-            Event::ToggleScriptedIndicator(ind.indicator),
-        ));
-        btn.into()
+    let main_action: Element<'a, PaneMessage> = if is_available {
+        main_btn
+            .on_press(PaneMessage::PaneEvent(
+                pane,
+                Event::ToggleScriptedIndicator(ind.indicator),
+            ))
+            .into()
     } else {
-        tooltip(btn, ind.unavailable_reason, TooltipPosition::Top)
+        tooltip(main_btn, ind.unavailable_reason, TooltipPosition::Top)
+    };
+
+    if !is_active {
+        return main_action;
     }
+
+    let mut right = row![].spacing(4).align_y(Alignment::Center);
+
+    if let (Some(instance_id), Some(mode)) = (ind.active_instance_id, ind.effective_mode) {
+        let (mode_label, next_mode) = match mode {
+            data::chart::kline::indicators::IndicatorAttachmentMode::Overlay => (
+                "Chart",
+                data::chart::kline::indicators::IndicatorAttachmentMode::Panel,
+            ),
+            data::chart::kline::indicators::IndicatorAttachmentMode::Panel => (
+                "Panel",
+                data::chart::kline::indicators::IndicatorAttachmentMode::Overlay,
+            ),
+        };
+        let mode_btn = button(text(mode_label).size(11))
+            .padding(padding::left(6).right(6).top(2).bottom(2))
+            .style(move |theme, status| style::button::modifier(theme, status, false))
+            .on_press(PaneMessage::PaneEvent(
+                pane,
+                Event::SetScriptedIndicatorAttachment(instance_id, next_mode),
+            ));
+        right = right.push(mode_btn);
+    }
+
+    right = right.push(container(icon_text(Icon::Checkmark, 12)));
+
+    row![main_action, right,]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]
