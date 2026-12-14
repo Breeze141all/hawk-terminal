@@ -79,6 +79,25 @@ impl Chart for KlineChart {
             {
                 continue;
             }
+            if *selected_indicator == KlineIndicator::Volume && !self.config.volume_show_panel {
+                continue;
+            }
+            if *selected_indicator == KlineIndicator::Cvd && !self.config.cvd_show_panel {
+                continue;
+            }
+            if *selected_indicator == KlineIndicator::OpenInterest
+                && !self.config.open_interest_show_panel
+            {
+                continue;
+            }
+            if *selected_indicator == KlineIndicator::Vwap && !self.config.vwap_show_panel {
+                continue;
+            }
+            if *selected_indicator == KlineIndicator::CvdDivergence
+                && !self.config.cvd_divergence_show_panel
+            {
+                continue;
+            }
             if let Some(indi) = self.indicators[*selected_indicator].as_ref() {
                 elements.push(indi.element(chart_state, earliest..=latest));
             }
@@ -87,7 +106,8 @@ impl Chart for KlineChart {
         // 2. Scripted panel indicators
         for instance in self.indicator_instances.instances() {
             let def = instance.kind.definition();
-            if def.attachment_mode != data::chart::kline::indicators::IndicatorAttachmentMode::Panel
+            if instance.effective_attachment_mode()
+                != data::chart::kline::indicators::IndicatorAttachmentMode::Panel
             {
                 continue;
             }

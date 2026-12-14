@@ -85,18 +85,19 @@ fn test_insert_raw_trades_deduplication() {
 
 #[test]
 fn test_lod_level_transitions() {
-    let min_w = 80.0;
+    let min_w = 40.0;
 
-    // < 35.0 width -> Candle LOD
-    assert!(lod_level(34.9, 20.0, min_w) == LodLevel::Candle);
-    assert!(lod_level(10.0, 5.0, min_w) == LodLevel::Candle);
+    // < 1.8 width -> Candle LOD
+    assert!(lod_level(1.7, 20.0, min_w) == LodLevel::Candle);
+    assert!(lod_level(1.0, 5.0, min_w) == LodLevel::Candle);
 
-    // >= 35.0 and < min_w (or height < 10.0) -> Heatmap LOD
-    assert!(lod_level(50.0, 20.0, min_w) == LodLevel::Heatmap);
-    assert!(lod_level(90.0, 9.0, min_w) == LodLevel::Heatmap);
+    // >= 1.8 and < min_w (or height < 4.0) -> Heatmap LOD (Footprint graphic visible even when zoomed out)
+    assert!(lod_level(4.0, 0.8, min_w) == LodLevel::Heatmap);
+    assert!(lod_level(30.0, 20.0, min_w) == LodLevel::Heatmap);
+    assert!(lod_level(50.0, 3.9, min_w) == LodLevel::Heatmap);
 
-    // >= min_w and height >= 10.0 -> Full LOD
-    assert!(lod_level(80.0, 10.0, min_w) == LodLevel::Full);
+    // >= min_w and height >= 4.0 -> Full LOD
+    assert!(lod_level(40.0, 4.0, min_w) == LodLevel::Full);
     assert!(lod_level(150.0, 25.0, min_w) == LodLevel::Full);
 }
 
@@ -4323,4 +4324,133 @@ fn test_ter35_contextual_mouse_interaction_for_drawing_tools_and_selection() {
     };
     let ic_pan = chart.mouse_interaction(&pan_interaction, bounds, cursor_over);
     assert_eq!(ic_pan, mouse::Interaction::Grabbing);
+}
+
+#[test]
+fn test_all_kline_indicators_configurable_and_apply_settings() {
+    use data::chart::indicator::KlineIndicator;
+    use data::chart::kline::{Config, TpoElementColor};
+
+    let all_indicators = [
+        KlineIndicator::Volume,
+        KlineIndicator::BarAnalysis,
+        KlineIndicator::OpenInterest,
+        KlineIndicator::MarketPulse,
+        KlineIndicator::NetOi,
+        KlineIndicator::Vpin,
+        KlineIndicator::Vwap,
+        KlineIndicator::Tpo,
+        KlineIndicator::RollingVwap,
+        KlineIndicator::Cvd,
+        KlineIndicator::BidAskRatio,
+        KlineIndicator::PositionFlow,
+        KlineIndicator::LiquidationHeatmap,
+        KlineIndicator::DepthImbalance,
+        KlineIndicator::CvdDivergence,
+    ];
+
+    let mut chart = make_test_chart();
+    let default_cfg = Config::factory_default();
+
+    // Verify all default indicator colors resolve to Auto (system theme)
+    assert_eq!(default_cfg.volume_up_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.volume_down_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.open_interest_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.market_pulse_color, TpoElementColor::Auto);
+    assert_eq!(
+        default_cfg.market_pulse_threshold_color,
+        TpoElementColor::Auto
+    );
+    assert_eq!(default_cfg.net_oi_long_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.net_oi_short_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.vpin_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.vpin_threshold_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.vwap_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.tpo_poc_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.tpo_ib_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.cvd_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.cvd_secondary_color, TpoElementColor::Auto);
+    assert_eq!(
+        default_cfg.cvd_market_scope,
+        data::chart::kline::CvdMarketScope::Chart
+    );
+    assert_eq!(
+        default_cfg.cvd_exchange_source,
+        data::chart::kline::CvdExchangeSource::Chart
+    );
+    assert_eq!(
+        default_cfg.cvd_reset_period,
+        data::chart::kline::CvdResetPeriod::None
+    );
+    assert_eq!(default_cfg.cvd_style, data::chart::kline::CvdStyle::Line);
+    assert!(default_cfg.cvd_show_zero_line);
+    assert_eq!(default_cfg.bid_ask_bull_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.bid_ask_bear_color, TpoElementColor::Auto);
+    assert_eq!(default_cfg.cvd_divergence_color, TpoElementColor::Auto);
+
+    let mut config = default_cfg;
+
+    // Verify all indicators can be expanded
+    for &ind in &all_indicators {
+        chart.toggle_indicator_settings(ind);
+        assert_eq!(chart.expanded_indicator, Some(ind));
+    }
+
+    // Mutate custom technical & color settings for every indicator
+    config.volume_show_delta = false;
+    config.volume_up_color = TpoElementColor::Cyan;
+    config.volume_down_color = TpoElementColor::Purple;
+    config.bar_analysis_show_delta_pct = false;
+    config.open_interest_mode = data::chart::kline::OpenInterestMode::Delta;
+    config.open_interest_color = TpoElementColor::Blue;
+    config.open_interest_show_points = false;
+    config.market_pulse_lookback = 30;
+    config.market_pulse_threshold = 85.0;
+    config.market_pulse_color = TpoElementColor::Orange;
+    config.market_pulse_threshold_color = TpoElementColor::White;
+    config.net_oi_depth = data::chart::kline::NetOiHistoryDepth::Days90;
+    config.net_oi_long_color = TpoElementColor::Cyan;
+    config.net_oi_short_color = TpoElementColor::Magenta;
+    config.vpin_num_buckets = 25;
+    config.vpin_threshold = 0.50;
+    config.vpin_ema_periods = 8;
+    config.vpin_auto_calibrate = false;
+    config.vpin_color = TpoElementColor::Blue;
+    config.vpin_threshold_color = TpoElementColor::Green;
+    config.vwap_period = data::chart::vwap::VwapPeriod::Weekly;
+    config.vwap_color = TpoElementColor::Purple;
+    config.vwap_show_points = false;
+    config.tpo_show_poc = false;
+    config.tpo_show_ib = false;
+    config.tpo_poc_color = TpoElementColor::Yellow;
+    config.tpo_ib_color = TpoElementColor::Amber;
+    config.cvd_reset_daily = true;
+    config.cvd_reset_period = data::chart::kline::CvdResetPeriod::Weekly;
+    config.cvd_market_scope = data::chart::kline::CvdMarketScope::Dual;
+    config.cvd_exchange_source = data::chart::kline::CvdExchangeSource::Binance;
+    config.cvd_style = data::chart::kline::CvdStyle::Histogram;
+    config.cvd_color = TpoElementColor::Amber;
+    config.cvd_secondary_color = TpoElementColor::Purple;
+    config.cvd_show_points = false;
+    config.cvd_show_zero_line = false;
+    config.bid_ask_threshold = 1.5;
+    config.bid_ask_bull_color = TpoElementColor::Cyan;
+    config.bid_ask_bear_color = TpoElementColor::Magenta;
+    config.cvd_divergence_mode = data::chart::kline::CvdDivergenceMode::SpotOnly;
+    config.cvd_divergence_color = TpoElementColor::Orange;
+    config.cvd_divergence_show_points = false;
+    config.cvd_divergence_show_overlay = false;
+    config.cvd_divergence_show_panel = false;
+    config.cvd_divergence_overlay_line = true;
+
+    // Apply config to all indicators
+    for &ind in &all_indicators {
+        let mut instance = crate::chart::indicator::kline::make_empty(ind);
+        crate::chart::indicator::kline::apply_chart_config(instance.as_mut(), &config);
+    }
+
+    // Verify serde roundtrip preserves all indicator settings
+    let serialized = serde_json::to_string(&config).expect("serialization failed");
+    let deserialized: Config = serde_json::from_str(&serialized).expect("deserialization failed");
+    assert_eq!(config, deserialized);
 }

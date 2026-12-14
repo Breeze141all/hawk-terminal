@@ -100,6 +100,13 @@ impl KlineChart {
             .filter(|(kind, val)| {
                 kind.is_panel()
                     && (*kind != KlineIndicator::RollingVwap || self.config.rolling_vwap_show_panel)
+                    && (*kind != KlineIndicator::Volume || self.config.volume_show_panel)
+                    && (*kind != KlineIndicator::Cvd || self.config.cvd_show_panel)
+                    && (*kind != KlineIndicator::OpenInterest
+                        || self.config.open_interest_show_panel)
+                    && (*kind != KlineIndicator::Vwap || self.config.vwap_show_panel)
+                    && (*kind != KlineIndicator::CvdDivergence
+                        || self.config.cvd_divergence_show_panel)
                     && KlineIndicator::for_market(market).contains(kind)
                     && val.is_some()
             })
@@ -110,7 +117,7 @@ impl KlineChart {
             .iter()
             .filter(|inst| {
                 let def = inst.kind.definition();
-                def.attachment_mode
+                inst.effective_attachment_mode()
                     == data::chart::kline::indicators::IndicatorAttachmentMode::Panel
                     && (def.supported_markets.is_empty() || def.supported_markets.contains(&market))
             })
@@ -223,6 +230,33 @@ impl KlineChart {
         self.sync_panel_splits(prev_panel_count);
         self.invalidate_all();
         true
+    }
+
+    pub fn set_scripted_indicator_attachment(
+        &mut self,
+        id: data::chart::kline::indicators::IndicatorInstanceId,
+        mode: Option<data::chart::kline::indicators::IndicatorAttachmentMode>,
+    ) -> bool {
+        let prev_panel_count = self.active_panel_indicators_count();
+        let mut modified = false;
+        let mut instances = self.indicator_instances.instances().to_vec();
+        for inst in &mut instances {
+            if inst.id == id {
+                inst.attachment_override = mode;
+                modified = true;
+                break;
+            }
+        }
+        if modified {
+            self.indicator_instances =
+                data::chart::kline::indicators::IndicatorInstanceStore::from_instances(
+                    instances,
+                    self.chart.basis,
+                );
+            self.sync_panel_splits(prev_panel_count);
+            self.invalidate_all();
+        }
+        modified
     }
 
     pub fn toggle_indicator(&mut self, indicator: KlineIndicator) {

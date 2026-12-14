@@ -556,3 +556,330 @@ pub(super) fn draw_rolling_vwap_overlay(
         }
     }
 }
+
+pub(super) struct VolumeOverlayStyle {
+    pub(super) candle_width: f32,
+    pub(super) height_pct: u8,
+    pub(super) opacity: f32,
+    pub(super) show_delta: bool,
+    pub(super) up_color: Option<iced::Color>,
+    pub(super) down_color: Option<iced::Color>,
+}
+
+pub(super) fn draw_volume_overlay(
+    data_source: &PlotData<KlineDataPoint>,
+    frame: &mut canvas::Frame,
+    interval_to_x: impl Fn(u64) -> f32,
+    earliest: u64,
+    latest: u64,
+    palette: &Extended,
+    region: &Rectangle,
+    style: VolumeOverlayStyle,
+) {
+    if earliest > latest {
+        return;
+    }
+
+    let max_vol = match data_source {
+        PlotData::TimeBased(ts) => ts
+            .datapoints
+            .range(earliest..=latest)
+            .map(|(_, dp)| dp.kline.volume.total_f32())
+            .fold(0.0_f32, f32::max),
+        PlotData::TickBased(ta) => {
+            let e = earliest as usize;
+            let l = latest as usize;
+            ta.datapoints
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i >= e && *i <= l)
+                .map(|(_, dp)| dp.kline.volume.total_f32())
+                .fold(0.0_f32, f32::max)
+        }
+    };
+
+    if max_vol <= 0.0 {
+        return;
+    }
+
+    let max_h = region.height * ((style.height_pct as f32) / 100.0).clamp(0.05, 0.70);
+    let bottom_y = region.y + region.height;
+    let alpha = style.opacity.clamp(0.05, 1.0);
+
+    let default_up = palette.success.base.color;
+    let default_down = palette.danger.base.color;
+    let up_c = style.up_color.unwrap_or(default_up);
+    let down_c = style.down_color.unwrap_or(default_down);
+
+    let render_bar = |frame: &mut canvas::Frame, x_pos: f32, kline: &exchange::Kline| {
+        let total = kline.volume.total_f32();
+        if total <= 0.0 {
+            return;
+        }
+
+        let h = (total / max_vol) * max_h;
+        let is_up = if style.show_delta {
+            match kline.volume {
+                exchange::VolumeSplit::BuySell { buy, sell } => buy >= sell,
+                exchange::VolumeSplit::Total(_) => kline.close >= kline.open,
+            }
+        } else {
+            kline.close >= kline.open
+        };
+
+        let base_c = if is_up { up_c } else { down_c };
+        let bar_color = base_c.scale_alpha(alpha);
+
+        let w = (style.candle_width * 0.9).max(1.0);
+        let bar_x = x_pos - w / 2.0;
+        let bar_y = bottom_y - h;
+
+        frame.fill_rectangle(Point::new(bar_x, bar_y), Size::new(w, h), bar_color);
+    };
+
+    match data_source {
+        PlotData::TimeBased(ts) => {
+            for (&time, dp) in ts.datapoints.range(earliest..=latest) {
+                let x = interval_to_x(time);
+                render_bar(frame, x, &dp.kline);
+            }
+        }
+        PlotData::TickBased(ta) => {
+            let e = earliest as usize;
+            let l = latest as usize;
+            for (idx, dp) in ta.datapoints.iter().enumerate() {
+                if idx >= e && idx <= l {
+                    let x = interval_to_x(idx as u64);
+                    render_bar(frame, x, &dp.kline);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn draw_cvd_overlay(
+    cvd_indi: Option<&crate::chart::indicator::kline::cvd::CvdIndicator>,
+    data_source: &PlotData<KlineDataPoint>,
+    frame: &mut canvas::Frame,
+    interval_to_x: impl Fn(u64) -> f32,
+    earliest: u64,
+    latest: u64,
+    palette: &Extended,
+    region: &Rectangle,
+    custom_color: Option<iced::Color>,
+    secondary_color: Option<iced::Color>,
+) {
+    if earliest > latest {
+        return;
+    }
+    let Some(indi) = cvd_indi else {
+        return;
+    };
+
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    let mut sec_points: Vec<(f32, f32)> = Vec::new();
+
+    let collect_pt =
+        |x: f32, key: u64, acc: &mut Vec<(f32, f32)>, sec_acc: &mut Vec<(f32, f32)>| {
+            if let Some(pt) = indi.data.get(&key)
+                && x.is_finite()
+                && pt.cvd.is_finite()
+            {
+                acc.push((x, pt.cvd));
+                if let Some(sec) = pt.secondary_cvd
+                    && sec.is_finite()
+                {
+                    sec_acc.push((x, sec));
+                }
+            }
+        };
+
+    match data_source {
+        PlotData::TimeBased(ts) => {
+            for (&time, _) in ts.datapoints.range(earliest..=latest) {
+                collect_pt(interval_to_x(time), time, &mut points, &mut sec_points);
+            }
+        }
+        PlotData::TickBased(ta) => {
+            let e = earliest as usize;
+            let l = latest as usize;
+            for (idx, dp) in ta.datapoints.iter().enumerate() {
+                if idx >= e && idx <= l {
+                    collect_pt(
+                        interval_to_x(idx as u64),
+                        idx as u64,
+                        &mut points,
+                        &mut sec_points,
+                    );
+                    if points
+                        .last()
+                        .is_none_or(|p| p.0 != interval_to_x(idx as u64))
+                    {
+                        collect_pt(
+                            interval_to_x(idx as u64),
+                            dp.kline.time,
+                            &mut points,
+                            &mut sec_points,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if points.len() >= 2 {
+        let (min_v, max_v) = points.iter().fold(
+            (f32::INFINITY, f32::NEG_INFINITY),
+            |(min_val, max_val), (_, val)| (min_val.min(*val), max_val.max(*val)),
+        );
+
+        if max_v > min_v {
+            let range = max_v - min_v;
+            let line_path = Path::new(|builder| {
+                let mut first = true;
+                for &(x, val) in &points {
+                    let normalized = (val - min_v) / range;
+                    let y = region.y + region.height * (0.85 - 0.70 * normalized);
+                    if y.is_finite() {
+                        if first {
+                            builder.move_to(Point::new(x, y));
+                            first = false;
+                        } else {
+                            builder.line_to(Point::new(x, y));
+                        }
+                    }
+                }
+            });
+            let stroke_c = custom_color
+                .unwrap_or(palette.primary.base.color)
+                .scale_alpha(0.7);
+            frame.stroke(
+                &line_path,
+                canvas::Stroke::default()
+                    .with_color(stroke_c)
+                    .with_width(1.5),
+            );
+        }
+    }
+
+    if sec_points.len() >= 2 {
+        let (min_v, max_v) = sec_points.iter().fold(
+            (f32::INFINITY, f32::NEG_INFINITY),
+            |(min_val, max_val), (_, val)| (min_val.min(*val), max_val.max(*val)),
+        );
+
+        if max_v > min_v {
+            let range = max_v - min_v;
+            let line_path = Path::new(|builder| {
+                let mut first = true;
+                for &(x, val) in &sec_points {
+                    let normalized = (val - min_v) / range;
+                    let y = region.y + region.height * (0.85 - 0.70 * normalized);
+                    if y.is_finite() {
+                        if first {
+                            builder.move_to(Point::new(x, y));
+                            first = false;
+                        } else {
+                            builder.line_to(Point::new(x, y));
+                        }
+                    }
+                }
+            });
+            let stroke_c = secondary_color
+                .unwrap_or(palette.danger.base.color)
+                .scale_alpha(0.7);
+            frame.stroke(
+                &line_path,
+                canvas::Stroke::default()
+                    .with_color(stroke_c)
+                    .with_width(1.5),
+            );
+        }
+    }
+}
+
+pub(super) fn draw_cvd_divergence_overlay(
+    cvd_div_indi: Option<&crate::chart::indicator::kline::cvd_divergence::CvdDivergenceIndicator>,
+    data_source: &PlotData<KlineDataPoint>,
+    frame: &mut canvas::Frame,
+    interval_to_x: impl Fn(u64) -> f32,
+    earliest: u64,
+    latest: u64,
+    region: &Rectangle,
+    custom_color: Option<iced::Color>,
+) {
+    if earliest > latest {
+        return;
+    }
+    let Some(indi) = cvd_div_indi else {
+        return;
+    };
+
+    let mut spread_points: Vec<(f32, f32)> = Vec::new();
+    let collect_pt = |x: f32, key: u64, acc: &mut Vec<(f32, f32)>| {
+        if let Some(pt) = indi.data.get(&key)
+            && x.is_finite()
+            && pt.spread.is_finite()
+        {
+            acc.push((x, pt.spread));
+        }
+    };
+
+    match data_source {
+        PlotData::TimeBased(ts) => {
+            for (&time, _) in ts.datapoints.range(earliest..=latest) {
+                collect_pt(interval_to_x(time), time, &mut spread_points);
+            }
+        }
+        PlotData::TickBased(ta) => {
+            let e = earliest as usize;
+            let l = latest as usize;
+            for (idx, dp) in ta.datapoints.iter().enumerate() {
+                if idx >= e && idx <= l {
+                    collect_pt(interval_to_x(idx as u64), idx as u64, &mut spread_points);
+                    if spread_points
+                        .last()
+                        .is_none_or(|p| p.0 != interval_to_x(idx as u64))
+                    {
+                        collect_pt(interval_to_x(idx as u64), dp.kline.time, &mut spread_points);
+                    }
+                }
+            }
+        }
+    }
+
+    if spread_points.len() >= 2 {
+        let (min_s, max_s) = spread_points.iter().fold(
+            (f32::INFINITY, f32::NEG_INFINITY),
+            |(min_val, max_val), (_, val)| (min_val.min(*val), max_val.max(*val)),
+        );
+
+        if max_s > min_s {
+            let range = max_s - min_s;
+            let line_path = Path::new(|builder| {
+                let mut first = true;
+                for &(x, spread) in &spread_points {
+                    let normalized = (spread - min_s) / range;
+                    let y = region.y + region.height * (0.85 - 0.70 * normalized);
+                    if y.is_finite() {
+                        if first {
+                            builder.move_to(Point::new(x, y));
+                            first = false;
+                        } else {
+                            builder.line_to(Point::new(x, y));
+                        }
+                    }
+                }
+            });
+            let stroke_color = custom_color
+                .unwrap_or(iced::Color::from_rgb8(0, 180, 216))
+                .scale_alpha(0.65);
+            frame.stroke(
+                &line_path,
+                canvas::Stroke::default()
+                    .with_color(stroke_color)
+                    .with_width(1.5),
+            );
+        }
+    }
+}

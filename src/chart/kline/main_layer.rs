@@ -87,8 +87,8 @@ impl KlineChart {
                 let cell_width_unscaled = chart.cell_width * chart.scaling;
 
                 let text_screen_size = {
-                    let text_size_from_height = (cell_height_unscaled * 0.72).clamp(8.0, 13.0);
-                    let text_size_from_width = (cell_width_unscaled * 0.12).clamp(8.0, 13.0);
+                    let text_size_from_height = (cell_height_unscaled * 0.72).clamp(3.0, 13.0);
+                    let text_size_from_width = (cell_width_unscaled * 0.12).clamp(3.0, 13.0);
 
                     text_size_from_height.min(text_size_from_width)
                 };
@@ -429,6 +429,37 @@ impl KlineChart {
             }
         }
 
+        if self.indicators[KlineIndicator::Volume].is_some() && self.config.volume_show_overlay {
+            let candle_width = chart.cell_width * 0.8;
+            let up_c = self
+                .config
+                .volume_up_color
+                .to_rgb()
+                .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+            let down_c = self
+                .config
+                .volume_down_color
+                .to_rgb()
+                .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+            draw_volume_overlay(
+                &self.data_source,
+                frame,
+                interval_to_x,
+                earliest,
+                latest,
+                palette,
+                &region,
+                VolumeOverlayStyle {
+                    candle_width,
+                    height_pct: self.config.volume_overlay_height_pct,
+                    opacity: self.config.volume_overlay_opacity,
+                    show_delta: self.config.volume_show_delta,
+                    up_color: up_c,
+                    down_color: down_c,
+                },
+            );
+        }
+
         if self.indicators[KlineIndicator::Vwap].is_some() {
             draw_vwap_overlay(
                 &self.data_source,
@@ -486,16 +517,16 @@ impl KlineChart {
                 visible_min_price,
                 visible_max_price,
                 true,
-                false,
+                self.config.tpo_show_ib,
                 true,
-                true,
+                self.config.tpo_show_poc,
                 true,
                 data::chart::tpo::SessionPeriod::Daily,
                 &[],
                 &[],
                 data::chart::kline::TpoColorScheme::default(),
-                data::chart::kline::TpoElementColor::default(),
-                data::chart::kline::TpoElementColor::default(),
+                self.config.tpo_ib_color,
+                self.config.tpo_poc_color,
                 data::chart::kline::TpoElementColor::default(),
                 palette,
                 self.is_replay_active(),
@@ -515,6 +546,67 @@ impl KlineChart {
             palette,
             &region,
         );
+
+        if self.indicators[KlineIndicator::Cvd].is_some() && self.config.cvd_show_overlay {
+            let cvd_indi = self.indicators[KlineIndicator::Cvd]
+                .as_ref()
+                .and_then(|b| b.as_any())
+                .and_then(|a| {
+                    a.downcast_ref::<crate::chart::indicator::kline::cvd::CvdIndicator>()
+                });
+
+            let custom_color = self
+                .config
+                .cvd_color
+                .to_rgb()
+                .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+            let secondary_color = self
+                .config
+                .cvd_secondary_color
+                .to_rgb()
+                .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+
+            draw_cvd_overlay(
+                cvd_indi,
+                &self.data_source,
+                frame,
+                interval_to_x,
+                earliest,
+                latest,
+                palette,
+                &region,
+                custom_color,
+                secondary_color,
+            );
+        }
+
+        if self.indicators[KlineIndicator::CvdDivergence].is_some()
+            && self.config.cvd_divergence_show_overlay
+        {
+            let cvd_div_indi = self.indicators[KlineIndicator::CvdDivergence]
+                .as_ref()
+                .and_then(|b| b.as_any())
+                .and_then(|a| {
+                    a.downcast_ref::<crate::chart::indicator::kline::cvd_divergence::CvdDivergenceIndicator>()
+                });
+
+            let custom_color = self
+                .config
+                .cvd_divergence_color
+                .to_rgb()
+                .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+
+            draw_cvd_divergence_overlay(
+                cvd_div_indi,
+                &self.data_source,
+                frame,
+                interval_to_x,
+                earliest,
+                latest,
+                &region,
+                custom_color,
+            );
+        }
 
         chart.draw_last_price_line(frame, palette, region);
     }
