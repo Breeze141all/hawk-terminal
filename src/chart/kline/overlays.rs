@@ -883,3 +883,92 @@ pub(super) fn draw_cvd_divergence_overlay(
         }
     }
 }
+
+pub(super) fn draw_open_interest_overlay(
+    oi_indi: Option<&crate::chart::indicator::kline::open_interest::OpenInterestIndicator>,
+    data_source: &PlotData<KlineDataPoint>,
+    frame: &mut canvas::Frame,
+    interval_to_x: impl Fn(u64) -> f32,
+    earliest: u64,
+    latest: u64,
+    palette: &Extended,
+    region: &Rectangle,
+    custom_color: Option<iced::Color>,
+) {
+    if earliest > latest || !matches!(data_source, PlotData::TimeBased(_)) {
+        return;
+    }
+    let Some(indi) = oi_indi else {
+        return;
+    };
+
+    let series = indi.active_series();
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    for (&time, &val) in series.range(earliest..=latest) {
+        let x = interval_to_x(time);
+        if x.is_finite() && val.is_finite() {
+            points.push((x, val));
+        }
+    }
+
+    if points.len() < 2 {
+        return;
+    }
+
+    let (min_v, max_v) = points.iter().fold(
+        (f32::INFINITY, f32::NEG_INFINITY),
+        |(min_val, max_val), (_, val)| (min_val.min(*val), max_val.max(*val)),
+    );
+    let range = max_v - min_v;
+
+    if indi.mode() == data::chart::kline::OpenInterestMode::Delta
+        && min_v < 0.0
+        && max_v > 0.0
+        && range > 0.0
+    {
+        let zero_norm = (0.0 - min_v) / range;
+        let zero_y = region.y + region.height * (0.85 - 0.70 * zero_norm);
+        if zero_y.is_finite() {
+            let zero_path = Path::line(
+                Point::new(region.x, zero_y),
+                Point::new(region.x + region.width, zero_y),
+            );
+            frame.stroke(
+                &zero_path,
+                canvas::Stroke::default()
+                    .with_color(palette.background.strong.color.scale_alpha(0.4))
+                    .with_width(1.0),
+            );
+        }
+    }
+
+    let line_path = Path::new(|builder| {
+        let mut first = true;
+        for &(x, val) in &points {
+            let normalized = if range > 0.0 {
+                (val - min_v) / range
+            } else {
+                0.5
+            };
+            let y = region.y + region.height * (0.85 - 0.70 * normalized);
+            if y.is_finite() {
+                if first {
+                    builder.move_to(Point::new(x, y));
+                    first = false;
+                } else {
+                    builder.line_to(Point::new(x, y));
+                }
+            }
+        }
+    });
+
+    let stroke_color = custom_color
+        .unwrap_or(palette.secondary.strong.color)
+        .scale_alpha(0.75);
+    frame.stroke(
+        &line_path,
+        canvas::Stroke::default()
+            .with_color(stroke_color)
+            .with_width(1.5),
+    );
+}

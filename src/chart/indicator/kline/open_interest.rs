@@ -38,6 +38,17 @@ impl OpenInterestIndicator {
         }
     }
 
+    pub fn active_series(&self) -> &BTreeMap<u64, f32> {
+        match self.mode {
+            data::chart::kline::OpenInterestMode::Absolute => &self.data,
+            data::chart::kline::OpenInterestMode::Delta => &self.delta_data,
+        }
+    }
+
+    pub fn mode(&self) -> data::chart::kline::OpenInterestMode {
+        self.mode
+    }
+
     fn update_delta_data(&mut self) {
         self.delta_data.clear();
         let mut prev = None;
@@ -121,10 +132,7 @@ impl OpenInterestIndicator {
             plot
         };
 
-        let data = match self.mode {
-            data::chart::kline::OpenInterestMode::Absolute => &self.data,
-            data::chart::kline::OpenInterestMode::Delta => &self.delta_data,
-        };
+        let data = self.active_series();
 
         indicator_row(main_chart, &self.cache, plot, data, visible_range)
     }
@@ -173,6 +181,14 @@ impl KlineIndicatorImpl for OpenInterestIndicator {
 
     fn clear_crosshair_caches(&mut self) {
         self.cache.clear_crosshair();
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     fn element<'a>(
@@ -239,5 +255,50 @@ impl KlineIndicatorImpl for OpenInterestIndicator {
         self.data.extend(data.iter().map(|oi| (oi.time, oi.value)));
         self.update_delta_data();
         self.clear_all_caches();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_open_interest_active_series_and_downcast() {
+        let mut oi = OpenInterestIndicator::new();
+        oi.on_open_interest(&[
+            exchange::OpenInterest {
+                time: 1000,
+                value: 100.0,
+            },
+            exchange::OpenInterest {
+                time: 2000,
+                value: 125.0,
+            },
+            exchange::OpenInterest {
+                time: 3000,
+                value: 110.0,
+            },
+        ]);
+
+        assert_eq!(oi.active_series().get(&2000), Some(&125.0));
+
+        let cfg = data::chart::kline::Config {
+            open_interest_mode: data::chart::kline::OpenInterestMode::Delta,
+            ..Default::default()
+        };
+        oi.apply_config(&cfg);
+
+        assert_eq!(oi.mode(), data::chart::kline::OpenInterestMode::Delta);
+        assert_eq!(oi.active_series().get(&1000), Some(&0.0));
+        assert_eq!(oi.active_series().get(&2000), Some(&25.0));
+        assert_eq!(oi.active_series().get(&3000), Some(&-15.0));
+
+        let boxed: Box<dyn KlineIndicatorImpl> = Box::new(oi);
+        assert!(
+            boxed
+                .as_any()
+                .and_then(|a| a.downcast_ref::<OpenInterestIndicator>())
+                .is_some()
+        );
     }
 }

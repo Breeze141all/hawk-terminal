@@ -608,6 +608,35 @@ impl KlineChart {
             );
         }
 
+        if self.indicators[KlineIndicator::OpenInterest].is_some()
+            && self.config.open_interest_show_overlay
+        {
+            let oi_indi = self.indicators[KlineIndicator::OpenInterest]
+                .as_ref()
+                .and_then(|b| b.as_any())
+                .and_then(|a| {
+                    a.downcast_ref::<crate::chart::indicator::kline::open_interest::OpenInterestIndicator>()
+                });
+
+            let custom_color = self
+                .config
+                .open_interest_color
+                .to_rgb()
+                .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+
+            draw_open_interest_overlay(
+                oi_indi,
+                &self.data_source,
+                frame,
+                interval_to_x,
+                earliest,
+                latest,
+                palette,
+                &region,
+                custom_color,
+            );
+        }
+
         chart.draw_last_price_line(frame, palette, region);
     }
 }
