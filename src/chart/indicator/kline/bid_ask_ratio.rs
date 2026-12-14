@@ -29,6 +29,10 @@ pub struct BidAskRatioPoint {
 pub struct BidAskRatioIndicator {
     cache: Caches,
     pub data: BTreeMap<u64, BidAskRatioPoint>,
+    threshold: f32,
+    bull_color: Option<iced::Color>,
+    bear_color: Option<iced::Color>,
+    show_tooltip: bool,
 }
 
 impl BidAskRatioIndicator {
@@ -36,6 +40,10 @@ impl BidAskRatioIndicator {
         Self {
             cache: Caches::default(),
             data: BTreeMap::new(),
+            threshold: 1.0,
+            bull_color: None,
+            bear_color: None,
+            show_tooltip: true,
         }
     }
 
@@ -61,8 +69,9 @@ impl BidAskRatioIndicator {
             ))
         };
 
-        let bar_kind = |pt: &BidAskRatioPoint| BarClass::Overlay {
-            overlay: pt.ratio - 1.0,
+        let threshold = self.threshold;
+        let bar_kind = move |pt: &BidAskRatioPoint| BarClass::Overlay {
+            overlay: pt.ratio - threshold,
         };
 
         let value_fn = |pt: &BidAskRatioPoint| pt.ratio;
@@ -70,8 +79,15 @@ impl BidAskRatioIndicator {
         let plot = BarPlot::new(value_fn, bar_kind)
             .baseline(Baseline::Zero)
             .bar_width_factor(0.85)
-            .padding(0.1)
-            .with_tooltip(tooltip);
+            .up_color(self.bull_color)
+            .down_color(self.bear_color)
+            .padding(0.1);
+
+        let plot = if self.show_tooltip {
+            plot.with_tooltip(tooltip)
+        } else {
+            plot
+        };
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
@@ -112,6 +128,20 @@ impl Default for BidAskRatioIndicator {
 }
 
 impl KlineIndicatorImpl for BidAskRatioIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        self.threshold = config.bid_ask_threshold;
+        self.bull_color = config
+            .bid_ask_bull_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.bear_color = config
+            .bid_ask_bear_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.show_tooltip = config.bid_ask_ratio_show_tooltip;
+        self.clear_all_caches();
+    }
+
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }

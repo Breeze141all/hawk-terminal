@@ -21,6 +21,9 @@ pub struct VwapIndicator {
     cache: Caches,
     pub data: BTreeMap<u64, VwapPoint>,
     tracker: VwapTracker,
+    color: Option<iced::Color>,
+    show_points: bool,
+    show_tooltip: bool,
 }
 
 impl VwapIndicator {
@@ -29,6 +32,9 @@ impl VwapIndicator {
             cache: Caches::default(),
             data: BTreeMap::new(),
             tracker: VwapTracker::new(VwapPeriod::Daily),
+            color: None,
+            show_points: true,
+            show_tooltip: true,
         }
     }
 
@@ -53,10 +59,16 @@ impl VwapIndicator {
 
         let plot = LinePlot::new(value_fn)
             .stroke_width(1.5)
-            .show_points(true)
+            .show_points(self.show_points)
+            .color(self.color)
             .point_radius_factor(0.2)
-            .padding(0.08)
-            .with_tooltip(tooltip);
+            .padding(0.08);
+
+        let plot = if self.show_tooltip {
+            plot.with_tooltip(tooltip)
+        } else {
+            plot
+        };
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
@@ -69,6 +81,19 @@ impl Default for VwapIndicator {
 }
 
 impl KlineIndicatorImpl for VwapIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        if self.tracker.period != config.vwap_period {
+            self.tracker = VwapTracker::new(config.vwap_period);
+            self.data.clear();
+        }
+        self.color = config
+            .vwap_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.show_points = config.vwap_show_points;
+        self.show_tooltip = config.vwap_show_tooltip;
+        self.clear_all_caches();
+    }
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }

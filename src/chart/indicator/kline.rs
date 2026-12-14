@@ -77,6 +77,9 @@ pub trait KlineIndicatorImpl {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
     }
+
+    /// Apply general indicator configuration
+    fn apply_config(&mut self, _config: &data::chart::kline::Config) {}
 }
 
 pub struct FetchCtx<'a> {
@@ -87,11 +90,11 @@ pub struct FetchCtx<'a> {
     pub prefetch_earliest: u64,
 }
 
-/// Applies the chart-level settings that some indicators read (Depth Imbalance band and
-/// smoothing, liquidation heatmap OI weighting). Other indicators ignore it.
+/// Applies the chart-level settings that indicators read.
 pub fn apply_chart_config(indi: &mut dyn KlineIndicatorImpl, config: &data::chart::kline::Config) {
     super::kline::depth_imbalance::apply_chart_config(indi, config);
     super::kline::liquidation_heatmap::apply_chart_config(indi, config);
+    indi.apply_config(config);
 }
 
 pub fn make_empty(which: KlineIndicator) -> Box<dyn KlineIndicatorImpl> {

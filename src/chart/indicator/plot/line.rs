@@ -18,6 +18,7 @@ pub struct LinePlot<V, T> {
     pub stroke_width: f32,
     pub show_points: bool,
     pub point_radius_factor: f32,
+    pub color: Option<iced::Color>,
     _phantom: std::marker::PhantomData<T>,
 }
 
@@ -31,8 +32,14 @@ impl<V, T> LinePlot<V, T> {
             stroke_width: 1.0,
             show_points: true,
             point_radius_factor: 0.2,
+            color: None,
             _phantom: std::marker::PhantomData,
         }
+    }
+
+    pub fn color(mut self, c: Option<iced::Color>) -> Self {
+        self.color = c;
+        self
     }
     pub fn padding(mut self, p: f32) -> Self {
         self.padding = p;
@@ -113,7 +120,7 @@ where
         scale: &YScale,
     ) {
         let palette = theme.extended_palette();
-        let color = palette.secondary.strong.color;
+        let color = self.color.unwrap_or(palette.secondary.strong.color);
 
         let stroke = Stroke::with_color(
             Stroke {

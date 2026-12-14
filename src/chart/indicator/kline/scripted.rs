@@ -577,9 +577,47 @@ pub fn draw_scripted_indicator_overlays(
 
     for instance in indicator_instances.instances() {
         let def = instance.kind.definition();
-        if def.attachment_mode != IndicatorAttachmentMode::Overlay {
+        if instance.effective_attachment_mode() != IndicatorAttachmentMode::Overlay {
             continue;
         }
+
+        let is_price_scale = def.attachment_mode == IndicatorAttachmentMode::Overlay;
+        let mut min_val = f32::INFINITY;
+        let mut max_val = f32::NEG_INFINITY;
+        if !is_price_scale {
+            for out in &def.outputs {
+                if out.value_type != OutputValueType::Number {
+                    continue;
+                }
+                for &(idx, _) in &candle_indices {
+                    if let Some(v) = indicator_host
+                        .output_value_for(instance.id, &out.id, idx)
+                        .and_then(|v| v.as_number())
+                    {
+                        let f = v as f32;
+                        if f.is_finite() {
+                            min_val = min_val.min(f);
+                            max_val = max_val.max(f);
+                        }
+                    }
+                }
+            }
+            if !min_val.is_finite() || !max_val.is_finite() || min_val >= max_val {
+                min_val = 0.0;
+                max_val = 100.0;
+            }
+        }
+        let pad = region.height * 0.08;
+        let usable_h = (region.height - 2.0 * pad).max(1.0);
+        let range = (max_val - min_val).max(1e-6);
+
+        let to_canvas_y = |f: f32| -> f32 {
+            if is_price_scale {
+                price_to_y(Price::from_f32(f))
+            } else {
+                region.y + region.height - pad - ((f - min_val) / range) * usable_h
+            }
+        };
 
         // 1. Horizontal Levels
         let levels = indicator_host.level_outputs_for(instance.id);
@@ -589,7 +627,7 @@ pub fn draw_scripted_indicator_overlays(
                 if !f.is_finite() {
                     continue;
                 }
-                let y = price_to_y(Price::from_f32(f));
+                let y = to_canvas_y(f);
                 if !y.is_finite() {
                     continue;
                 }
@@ -633,8 +671,8 @@ pub fn draw_scripted_indicator_overlays(
             if !u.is_finite() || !l.is_finite() || !left_x.is_finite() || !right_x.is_finite() {
                 continue;
             }
-            let upper_y = price_to_y(Price::from_f32(u));
-            let lower_y = price_to_y(Price::from_f32(l));
+            let upper_y = to_canvas_y(u);
+            let lower_y = to_canvas_y(l);
             if !upper_y.is_finite() || !lower_y.is_finite() {
                 continue;
             }
@@ -669,8 +707,8 @@ pub fn draw_scripted_indicator_overlays(
                         let uf = u as f32;
                         let lf = l as f32;
                         if uf.is_finite() && lf.is_finite() && x.is_finite() {
-                            let uy = price_to_y(Price::from_f32(uf));
-                            let ly = price_to_y(Price::from_f32(lf));
+                            let uy = to_canvas_y(uf);
+                            let ly = to_canvas_y(lf);
                             if uy.is_finite() && ly.is_finite() {
                                 upper_points.push(Point::new(x, uy));
                                 lower_points.push(Point::new(x, ly));
@@ -716,7 +754,7 @@ pub fn draw_scripted_indicator_overlays(
                 {
                     let f = val as f32;
                     if f.is_finite() && x.is_finite() {
-                        let y = price_to_y(Price::from_f32(f));
+                        let y = to_canvas_y(f);
                         if y.is_finite() {
                             let pt = Point::new(x, y);
 
@@ -751,7 +789,7 @@ pub fn draw_scripted_indicator_overlays(
                 if let Some(val) = m.value {
                     let f = val as f32;
                     if f.is_finite() && x.is_finite() {
-                        let y = price_to_y(Price::from_f32(f));
+                        let y = to_canvas_y(f);
                         if y.is_finite() {
                             let color = m
                                 .color
@@ -785,9 +823,9 @@ pub fn draw_scripted_indicator_overlays(
                 let end_time =
                     resolve_candle_timestamp(data_source, &candle_indices, seg.end_index, latest);
                 let sx = interval_to_x(start_time);
-                let sy = price_to_y(Price::from_f32(sv_f));
+                let sy = to_canvas_y(sv_f);
                 let ex = interval_to_x(end_time);
-                let ey = price_to_y(Price::from_f32(ev_f));
+                let ey = to_canvas_y(ev_f);
                 if !sx.is_finite() || !sy.is_finite() || !ex.is_finite() || !ey.is_finite() {
                     continue;
                 }

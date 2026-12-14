@@ -73,6 +73,9 @@ pub struct VpinIndicator {
     config: VpinConfig,
     /// VPIN values by timestamp (mapped to kline timestamps for display)
     pub data: BTreeMap<u64, f32>,
+    color: Option<iced::Color>,
+    threshold_color: Option<iced::Color>,
+    show_tooltip: bool,
     /// Volume buckets for calculation
     buckets: Vec<VolumeBucket>,
     /// Current bucket being filled
@@ -89,6 +92,9 @@ impl VpinIndicator {
             cache: Caches::default(),
             config: VpinConfig::default(),
             data: BTreeMap::new(),
+            color: None,
+            threshold_color: None,
+            show_tooltip: true,
             buckets: Vec::new(),
             current_bucket: VolumeBucket::default(),
             bucket_volume: 0.0,
@@ -325,15 +331,44 @@ impl VpinIndicator {
         // Scale VPIN (0-1) to 0-100 for display
         let value_fn = |v: &f32| *v * 100.0;
 
-        let plot = MtmPlot::new(value_fn, threshold * 100.0)
-            .stroke_width(1.5)
-            .with_tooltip(tooltip);
+        let mut plot = MtmPlot::new(value_fn, threshold * 100.0).stroke_width(1.5);
+        if self.show_tooltip {
+            plot = plot.with_tooltip(tooltip);
+        }
+        plot.line_color = self.color;
+        plot.threshold_color = self.threshold_color;
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
 }
 
 impl KlineIndicatorImpl for VpinIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        let recalc = self.config.num_buckets != config.vpin_num_buckets as usize
+            || (self.config.threshold - config.vpin_threshold).abs() > f32::EPSILON
+            || self.config.ema_periods != config.vpin_ema_periods as usize
+            || self.config.auto_calibrate != config.vpin_auto_calibrate;
+
+        self.config.num_buckets = config.vpin_num_buckets as usize;
+        self.config.threshold = config.vpin_threshold;
+        self.config.ema_periods = config.vpin_ema_periods as usize;
+        self.config.auto_calibrate = config.vpin_auto_calibrate;
+
+        self.color = config
+            .vpin_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.threshold_color = config
+            .vpin_threshold_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.show_tooltip = config.vpin_show_tooltip;
+
+        if recalc {
+            self.recalculate();
+        }
+        self.clear_all_caches();
+    }
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }

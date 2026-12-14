@@ -1238,7 +1238,22 @@ pub async fn fetch_spot_klines(
             let arr = arr.as_array()?;
             let time = arr.first()?.as_u64()?;
             let close = arr.get(4)?.as_str()?.parse::<f32>().ok()?;
-            Some(SpotKline { time, close })
+            let volume = arr
+                .get(5)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            let buy_volume = arr
+                .get(9)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            Some(SpotKline {
+                time,
+                close,
+                volume,
+                buy_volume,
+            })
         })
         .collect();
 

@@ -34,6 +34,8 @@ pub struct BarPlot<V, CL, T> {
     pub classify: CL, // Single vs Overlay with signed overlay
     pub tooltip: Option<TooltipFn<T>>,
     pub baseline: Baseline,
+    pub up_color: Option<iced::Color>,
+    pub down_color: Option<iced::Color>,
     _phantom: std::marker::PhantomData<T>,
 }
 
@@ -46,8 +48,20 @@ impl<V, CL, T> BarPlot<V, CL, T> {
             classify,
             tooltip: None,
             baseline: Baseline::Zero,
+            up_color: None,
+            down_color: None,
             _phantom: std::marker::PhantomData,
         }
+    }
+
+    pub fn up_color(mut self, c: Option<iced::Color>) -> Self {
+        self.up_color = c;
+        self
+    }
+
+    pub fn down_color(mut self, c: Option<iced::Color>) -> Self {
+        self.down_color = c;
+        self
     }
 
     pub fn bar_width_factor(mut self, f: f32) -> Self {
@@ -168,7 +182,7 @@ where
                     frame.fill_rectangle(
                         Point::new(left, top_y),
                         Size::new(bar_width, h_total),
-                        palette.secondary.strong.color,
+                        self.up_color.unwrap_or(palette.secondary.strong.color),
                     );
                 }
                 BarClass::Colored(color) => {
@@ -180,9 +194,9 @@ where
                 }
                 BarClass::Overlay { overlay } => {
                     let base_color = if overlay >= 0.0 {
-                        palette.success.base.color
+                        self.up_color.unwrap_or(palette.success.base.color)
                     } else {
-                        palette.danger.base.color
+                        self.down_color.unwrap_or(palette.danger.base.color)
                     };
 
                     frame.fill_rectangle(

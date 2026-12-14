@@ -20,6 +20,10 @@ use std::ops::RangeInclusive;
 pub struct VolumeIndicator {
     cache: Caches,
     data: BTreeMap<u64, VolumeSplit>,
+    show_delta: bool,
+    show_tooltip: bool,
+    up_color: Option<iced::Color>,
+    down_color: Option<iced::Color>,
 }
 
 impl VolumeIndicator {
@@ -27,6 +31,10 @@ impl VolumeIndicator {
         Self {
             cache: Caches::default(),
             data: BTreeMap::new(),
+            show_delta: true,
+            show_tooltip: true,
+            up_color: None,
+            down_color: None,
         }
     }
 
@@ -46,7 +54,11 @@ impl VolumeIndicator {
             }
         };
 
-        let bar_kind = |vol: &VolumeSplit| {
+        let show_delta = self.show_delta;
+        let bar_kind = move |vol: &VolumeSplit| {
+            if !show_delta {
+                return BarClass::Single;
+            }
             match vol {
                 // total-only klines (Bybit, Hyperliquid, MEXC): a single bar
                 VolumeSplit::Total(_) => BarClass::Single,
@@ -61,13 +73,33 @@ impl VolumeIndicator {
 
         let plot = BarPlot::new(value_fn, bar_kind)
             .bar_width_factor(0.9)
-            .with_tooltip(tooltip);
+            .up_color(self.up_color)
+            .down_color(self.down_color);
+
+        let plot = if self.show_tooltip {
+            plot.with_tooltip(tooltip)
+        } else {
+            plot
+        };
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
 }
 
 impl KlineIndicatorImpl for VolumeIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        self.show_delta = config.volume_show_delta;
+        self.show_tooltip = config.volume_show_tooltip;
+        self.up_color = config
+            .volume_up_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.down_color = config
+            .volume_down_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.clear_all_caches();
+    }
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }

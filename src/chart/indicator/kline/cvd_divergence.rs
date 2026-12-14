@@ -70,6 +70,10 @@ impl CvdDivergencePoint {
 pub struct CvdDivergenceIndicator {
     cache: Caches,
     pub data: BTreeMap<u64, CvdDivergencePoint>,
+    mode: data::chart::kline::CvdDivergenceMode,
+    color: Option<iced::Color>,
+    show_points: bool,
+    show_tooltip: bool,
     perp_deltas: BTreeMap<u64, f32>,
     spot_deltas: BTreeMap<u64, f32>,
     spot_klines: BTreeMap<u64, f32>,
@@ -80,6 +84,10 @@ impl CvdDivergenceIndicator {
         Self {
             cache: Caches::default(),
             data: BTreeMap::new(),
+            mode: data::chart::kline::CvdDivergenceMode::Spread,
+            color: None,
+            show_points: true,
+            show_tooltip: true,
             perp_deltas: BTreeMap::new(),
             spot_deltas: BTreeMap::new(),
             spot_klines: BTreeMap::new(),
@@ -172,14 +180,25 @@ impl CvdDivergenceIndicator {
             ))
         };
 
-        let value_fn = |pt: &CvdDivergencePoint| pt.spread;
+        let mode = self.mode;
+        let value_fn = move |pt: &CvdDivergencePoint| match mode {
+            data::chart::kline::CvdDivergenceMode::Spread => pt.spread,
+            data::chart::kline::CvdDivergenceMode::SpotOnly => pt.spot_cvd,
+            data::chart::kline::CvdDivergenceMode::PerpOnly => pt.perp_cvd,
+        };
 
         let plot = LinePlot::new(value_fn)
             .stroke_width(1.5)
-            .show_points(true)
+            .show_points(self.show_points)
+            .color(self.color)
             .point_radius_factor(0.2)
-            .padding(0.08)
-            .with_tooltip(tooltip);
+            .padding(0.08);
+
+        let plot = if self.show_tooltip {
+            plot.with_tooltip(tooltip)
+        } else {
+            plot
+        };
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
@@ -192,6 +211,16 @@ impl Default for CvdDivergenceIndicator {
 }
 
 impl KlineIndicatorImpl for CvdDivergenceIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        self.mode = config.cvd_divergence_mode;
+        self.color = config
+            .cvd_divergence_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.show_points = config.cvd_divergence_show_points;
+        self.show_tooltip = config.cvd_divergence_show_tooltip;
+        self.clear_all_caches();
+    }
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }
@@ -213,11 +242,14 @@ impl KlineIndicatorImpl for CvdDivergenceIndicator {
             return None;
         }
 
+        let tf_ms = ctx.timeframe.to_milliseconds().max(60_000);
+        let lookback_ms = 500 * tf_ms;
+        let start = ctx
+            .visible_earliest
+            .max(ctx.kline_latest.saturating_sub(lookback_ms));
+
         if self.spot_klines.is_empty() {
-            return Some(FetchRange::SpotKline(
-                ctx.prefetch_earliest,
-                ctx.kline_latest,
-            ));
+            return Some(FetchRange::SpotKline(start, ctx.kline_latest));
         }
 
         None
@@ -260,11 +292,14 @@ impl KlineIndicatorImpl for CvdDivergenceIndicator {
         let mut prev_close: Option<f32> = None;
         for sk in klines {
             self.spot_klines.insert(sk.time, sk.close);
-            if let Some(prev) = prev_close {
-                let delta = sk.close - prev;
-                // Spot delta proxy based on spot price movement
-                self.spot_deltas.insert(sk.time, delta);
-            }
+            let delta = if sk.volume > 0.0 {
+                sk.delta()
+            } else if let Some(prev) = prev_close {
+                sk.close - prev
+            } else {
+                0.0
+            };
+            self.spot_deltas.insert(sk.time, delta);
             prev_close = Some(sk.close);
         }
         self.recalculate();
@@ -342,18 +377,9 @@ mod tests {
     fn test_on_spot_klines_proxy_delta_generation() {
         let mut indi = CvdDivergenceIndicator::new();
         let spot_klines = vec![
-            SpotKline {
-                time: 1000,
-                close: 100.0,
-            },
-            SpotKline {
-                time: 2000,
-                close: 105.0,
-            },
-            SpotKline {
-                time: 3000,
-                close: 102.0,
-            },
+            SpotKline::new(1000, 100.0),
+            SpotKline::new(2000, 105.0),
+            SpotKline::new(3000, 102.0),
         ];
 
         indi.insert_perp_delta(1000, 10.0, 10.0);

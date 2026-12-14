@@ -48,6 +48,10 @@ pub struct NetOiIndicator {
     raw_data: Vec<NetOiDataPoint>,
     /// Whether data has been fetched
     data_fetched: bool,
+    depth: data::chart::kline::NetOiHistoryDepth,
+    color_longs: Option<iced::Color>,
+    color_shorts: Option<iced::Color>,
+    show_tooltip: bool,
 }
 
 /// Combined value for display showing both components
@@ -66,6 +70,10 @@ impl NetOiIndicator {
             data: BTreeMap::new(),
             raw_data: Vec::new(),
             data_fetched: false,
+            depth: data::chart::kline::NetOiHistoryDepth::Auto,
+            color_longs: None,
+            color_shorts: None,
+            show_tooltip: true,
         }
     }
 
@@ -191,12 +199,16 @@ impl NetOiIndicator {
         let shorts_fn = |v: &NetOiValue| v.net_shorts;
 
         // Dual area plot: green for longs, red for shorts
-        let plot = DualAreaPlot::new(longs_fn, shorts_fn)
-            .with_tooltip(tooltip)
+        let mut plot = DualAreaPlot::new(longs_fn, shorts_fn)
             .stroke_width(1.5)
             .with_zero_line(true)
             .fill_alpha(0.25)
             .padding(0.15);
+        if self.show_tooltip {
+            plot = plot.with_tooltip(tooltip);
+        }
+        plot.color1 = self.color_longs;
+        plot.color2 = self.color_shorts;
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
@@ -215,6 +227,26 @@ impl NetOiIndicator {
 }
 
 impl KlineIndicatorImpl for NetOiIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        if self.depth != config.net_oi_depth {
+            self.depth = config.net_oi_depth;
+            self.data_fetched = false;
+            self.raw_data.clear();
+            self.data.clear();
+            self.net_longs.clear();
+            self.net_shorts.clear();
+        }
+        self.color_longs = config
+            .net_oi_long_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.color_shorts = config
+            .net_oi_short_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.show_tooltip = config.net_oi_show_tooltip;
+        self.clear_all_caches();
+    }
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }
@@ -246,7 +278,10 @@ impl KlineIndicatorImpl for NetOiIndicator {
             return None;
         }
 
-        let days = Self::get_fetch_days(ctx.timeframe);
+        let days = self
+            .depth
+            .to_days()
+            .unwrap_or_else(|| Self::get_fetch_days(ctx.timeframe));
         Some(FetchRange::NetOiData { days, interval })
     }
 

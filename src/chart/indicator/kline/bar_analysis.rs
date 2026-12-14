@@ -95,6 +95,14 @@ impl Default for BarAnalysisIndicator {
 }
 
 impl super::KlineIndicatorImpl for BarAnalysisIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        self.settings.show_buy_sell = config.bar_analysis_show_buy_sell;
+        self.settings.show_volume = config.bar_analysis_show_volume;
+        self.settings.show_delta = config.bar_analysis_show_delta;
+        self.settings.show_delta_pct = config.bar_analysis_show_delta_pct;
+        self.clear_all_caches();
+    }
+
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }

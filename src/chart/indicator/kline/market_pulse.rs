@@ -54,6 +54,9 @@ pub struct MarketPulseIndicator {
     config: MtmConfig,
     /// Computed MTM index values by timestamp (stores just the index for plotting)
     pub data: BTreeMap<u64, f32>,
+    color: Option<iced::Color>,
+    threshold_color: Option<iced::Color>,
+    show_tooltip: bool,
     /// Raw input data for calculations
     raw_volatility: BTreeMap<u64, f32>, // High - Low
     raw_volume: BTreeMap<u64, f32>,
@@ -73,6 +76,9 @@ impl MarketPulseIndicator {
             cache: Caches::default(),
             config: MtmConfig::default(),
             data: BTreeMap::new(),
+            color: None,
+            threshold_color: None,
+            show_tooltip: true,
             raw_volatility: BTreeMap::new(),
             raw_volume: BTreeMap::new(),
             raw_funding: BTreeMap::new(),
@@ -256,9 +262,12 @@ impl MarketPulseIndicator {
 
         let value_fn = |v: &f32| *v;
 
-        let plot = MtmPlot::new(value_fn, threshold)
-            .stroke_width(1.5)
-            .with_tooltip(tooltip);
+        let mut plot = MtmPlot::new(value_fn, threshold).stroke_width(1.5);
+        if self.show_tooltip {
+            plot = plot.with_tooltip(tooltip);
+        }
+        plot.line_color = self.color;
+        plot.threshold_color = self.threshold_color;
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
@@ -275,6 +284,25 @@ impl MarketPulseIndicator {
 }
 
 impl KlineIndicatorImpl for MarketPulseIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        let lookback_changed = self.config.lookback != config.market_pulse_lookback as usize;
+        self.config.lookback = config.market_pulse_lookback as usize;
+        self.config.threshold = config.market_pulse_threshold;
+        self.color = config
+            .market_pulse_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.threshold_color = config
+            .market_pulse_threshold_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.show_tooltip = config.market_pulse_show_tooltip;
+        if lookback_changed {
+            self.recalculate();
+        }
+        self.clear_all_caches();
+    }
+
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }

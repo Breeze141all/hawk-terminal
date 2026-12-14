@@ -948,11 +948,42 @@ pub struct FundingRate {
     pub rate: f32,
 }
 
-/// Spot kline data for basis calculation (futures - spot spread)
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Spot kline data for basis and CVD calculation
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SpotKline {
     pub time: u64,
     pub close: f32,
+    pub volume: f32,
+    pub buy_volume: f32,
+}
+
+impl SpotKline {
+    pub fn new(time: u64, close: f32) -> Self {
+        Self {
+            time,
+            close,
+            volume: 0.0,
+            buy_volume: 0.0,
+        }
+    }
+
+    pub fn with_volumes(time: u64, close: f32, volume: f32, buy_volume: f32) -> Self {
+        Self {
+            time,
+            close,
+            volume,
+            buy_volume,
+        }
+    }
+
+    pub fn delta(&self) -> f32 {
+        if self.volume > 0.0 {
+            let sell_volume = (self.volume - self.buy_volume).max(0.0);
+            self.buy_volume - sell_volume
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Market tension data combining multiple metrics for MTM Tension Index

@@ -22,6 +22,7 @@ pub struct RollingVwapIndicator {
     pub data: BTreeMap<u64, MultiRollingVwapPoint>,
     tracker: MultiRollingVwapTracker,
     pub colors: RollingVwapColors,
+    pub show_tooltip: bool,
 }
 
 impl RollingVwapIndicator {
@@ -31,6 +32,7 @@ impl RollingVwapIndicator {
             data: BTreeMap::new(),
             tracker: MultiRollingVwapTracker::new(),
             colors: RollingVwapColors::default(),
+            show_tooltip: true,
         }
     }
 
@@ -80,8 +82,13 @@ impl RollingVwapIndicator {
             .stroke_width(1.5)
             .show_points(true)
             .point_radius_factor(0.2)
-            .padding(0.08)
-            .with_tooltip(tooltip);
+            .padding(0.08);
+
+        let plot = if self.show_tooltip {
+            plot.with_tooltip(tooltip)
+        } else {
+            plot
+        };
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
@@ -94,6 +101,14 @@ impl Default for RollingVwapIndicator {
 }
 
 impl KlineIndicatorImpl for RollingVwapIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        self.set_colors(config.rolling_vwap_colors);
+        if self.show_tooltip != config.rolling_vwap_show_tooltip {
+            self.show_tooltip = config.rolling_vwap_show_tooltip;
+            self.clear_all_caches();
+        }
+    }
+
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }

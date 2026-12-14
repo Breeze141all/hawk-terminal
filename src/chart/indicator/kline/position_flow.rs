@@ -47,6 +47,7 @@ pub struct PositionFlowIndicator {
     raw_oi: BTreeMap<u64, f32>,
     cached_candles: Vec<(u64, f32, f32, VolumeSplit)>,
     pub colors: PositionFlowColors,
+    pub show_tooltip: bool,
 }
 
 impl PositionFlowIndicator {
@@ -57,6 +58,7 @@ impl PositionFlowIndicator {
             raw_oi: BTreeMap::new(),
             cached_candles: Vec::new(),
             colors: PositionFlowColors::default(),
+            show_tooltip: true,
         }
     }
 
@@ -157,8 +159,13 @@ impl PositionFlowIndicator {
         let plot = BarPlot::new(value_fn, bar_kind)
             .baseline(Baseline::Zero)
             .bar_width_factor(0.85)
-            .padding(0.08)
-            .with_tooltip(tooltip);
+            .padding(0.08);
+
+        let plot = if self.show_tooltip {
+            plot.with_tooltip(tooltip)
+        } else {
+            plot
+        };
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
@@ -215,6 +222,14 @@ impl Default for PositionFlowIndicator {
 }
 
 impl KlineIndicatorImpl for PositionFlowIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        self.set_colors(config.position_flow_colors);
+        if self.show_tooltip != config.position_flow_show_tooltip {
+            self.show_tooltip = config.position_flow_show_tooltip;
+            self.clear_all_caches();
+        }
+    }
+
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }
@@ -435,5 +450,20 @@ mod tests {
         let pt1 = pf.data.get(&2000).unwrap();
         assert_eq!(pt1.delta_oi, Some(150.0));
         assert_eq!(pt1.regime, PositionRegime::NewLongs);
+    }
+
+    #[test]
+    fn test_position_flow_show_tooltip_config() {
+        let mut pf = PositionFlowIndicator::new();
+        assert!(pf.show_tooltip);
+
+        let mut cfg = data::chart::kline::Config::factory_default();
+        cfg.position_flow_show_tooltip = false;
+        pf.apply_config(&cfg);
+        assert!(!pf.show_tooltip);
+
+        cfg.position_flow_show_tooltip = true;
+        pf.apply_config(&cfg);
+        assert!(pf.show_tooltip);
     }
 }

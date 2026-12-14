@@ -18,6 +18,11 @@ use std::{collections::BTreeMap, ops::RangeInclusive};
 pub struct OpenInterestIndicator {
     cache: Caches,
     pub data: BTreeMap<u64, f32>,
+    pub delta_data: BTreeMap<u64, f32>,
+    mode: data::chart::kline::OpenInterestMode,
+    color: Option<iced::Color>,
+    show_points: bool,
+    show_tooltip: bool,
 }
 
 impl OpenInterestIndicator {
@@ -25,6 +30,24 @@ impl OpenInterestIndicator {
         Self {
             cache: Caches::default(),
             data: BTreeMap::new(),
+            delta_data: BTreeMap::new(),
+            mode: data::chart::kline::OpenInterestMode::Absolute,
+            color: None,
+            show_points: true,
+            show_tooltip: true,
+        }
+    }
+
+    fn update_delta_data(&mut self) {
+        self.delta_data.clear();
+        let mut prev = None;
+        for (&time, &val) in &self.data {
+            let delta = match prev {
+                Some(p) => val - p,
+                None => 0.0,
+            };
+            self.delta_data.insert(time, delta);
+            prev = Some(val);
         }
     }
 
@@ -60,28 +83,50 @@ impl OpenInterestIndicator {
             }
         }
 
-        let tooltip = |value: &f32, next: Option<&f32>| {
-            let value_text = format!("Open Interest: {}", format_with_commas(*value));
-            let change_text = if let Some(next_value) = next {
-                let delta = next_value - *value;
-                let sign = if delta >= 0.0 { "+" } else { "" };
-                format!("Change: {}{}", sign, format_with_commas(delta))
-            } else {
-                "Change: N/A".to_string()
-            };
-            PlotTooltip::new(format!("{value_text}\n{change_text}"))
+        let mode = self.mode;
+        let tooltip = move |value: &f32, next: Option<&f32>| match mode {
+            data::chart::kline::OpenInterestMode::Absolute => {
+                let value_text = format!("Open Interest: {}", format_with_commas(*value));
+                let change_text = if let Some(next_value) = next {
+                    let delta = next_value - *value;
+                    let sign = if delta >= 0.0 { "+" } else { "" };
+                    format!("Change: {}{}", sign, format_with_commas(delta))
+                } else {
+                    "Change: N/A".to_string()
+                };
+                PlotTooltip::new(format!("{value_text}\n{change_text}"))
+            }
+            data::chart::kline::OpenInterestMode::Delta => {
+                let sign = if *value >= 0.0 { "+" } else { "" };
+                PlotTooltip::new(format!(
+                    "OI Delta (ΔOI): {}{}",
+                    sign,
+                    format_with_commas(*value)
+                ))
+            }
         };
 
         let value_fn = |v: &f32| *v;
 
         let plot = LinePlot::new(value_fn)
             .stroke_width(1.0)
-            .show_points(true)
+            .show_points(self.show_points)
+            .color(self.color)
             .point_radius_factor(0.2)
-            .padding(0.08)
-            .with_tooltip(tooltip);
+            .padding(0.08);
 
-        indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
+        let plot = if self.show_tooltip {
+            plot.with_tooltip(tooltip)
+        } else {
+            plot
+        };
+
+        let data = match self.mode {
+            data::chart::kline::OpenInterestMode::Absolute => &self.data,
+            data::chart::kline::OpenInterestMode::Delta => &self.delta_data,
+        };
+
+        indicator_row(main_chart, &self.cache, plot, data, visible_range)
     }
 
     // helper to compute (earliest, latest) present OI keys
@@ -109,6 +154,19 @@ impl OpenInterestIndicator {
 }
 
 impl KlineIndicatorImpl for OpenInterestIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        if self.mode != config.open_interest_mode {
+            self.mode = config.open_interest_mode;
+            self.update_delta_data();
+        }
+        self.color = config
+            .open_interest_color
+            .to_rgb()
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b));
+        self.show_points = config.open_interest_show_points;
+        self.show_tooltip = config.open_interest_show_tooltip;
+        self.clear_all_caches();
+    }
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }
@@ -179,6 +237,7 @@ impl KlineIndicatorImpl for OpenInterestIndicator {
 
     fn on_open_interest(&mut self, data: &[exchange::OpenInterest]) {
         self.data.extend(data.iter().map(|oi| (oi.time, oi.value)));
+        self.update_delta_data();
         self.clear_all_caches();
     }
 }

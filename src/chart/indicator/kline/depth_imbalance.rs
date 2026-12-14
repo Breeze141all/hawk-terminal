@@ -171,6 +171,7 @@ pub struct DepthImbalanceIndicator {
     pub data: BTreeMap<u64, DepthImbalancePoint>,
     twap_window: VecDeque<f32>,
     twap_window_size: usize,
+    pub show_tooltip: bool,
 }
 
 impl DepthImbalanceIndicator {
@@ -182,6 +183,7 @@ impl DepthImbalanceIndicator {
             data: BTreeMap::new(),
             twap_window: VecDeque::new(),
             twap_window_size: 10,
+            show_tooltip: true,
         }
     }
 
@@ -290,8 +292,13 @@ impl DepthImbalanceIndicator {
         let plot = BarPlot::new(value_fn, bar_kind)
             .baseline(Baseline::Zero)
             .bar_width_factor(0.85)
-            .padding(0.1)
-            .with_tooltip(tooltip);
+            .padding(0.1);
+
+        let plot = if self.show_tooltip {
+            plot.with_tooltip(tooltip)
+        } else {
+            plot
+        };
 
         indicator_row(main_chart, &self.cache, plot, &self.data, visible_range)
     }
@@ -318,6 +325,13 @@ pub fn apply_chart_config(indi: &mut dyn KlineIndicatorImpl, config: &data::char
 }
 
 impl KlineIndicatorImpl for DepthImbalanceIndicator {
+    fn apply_config(&mut self, config: &data::chart::kline::Config) {
+        if self.show_tooltip != config.depth_imbalance_show_tooltip {
+            self.show_tooltip = config.depth_imbalance_show_tooltip;
+            self.clear_all_caches();
+        }
+    }
+
     fn clear_all_caches(&mut self) {
         self.cache.clear_all();
     }
