@@ -371,12 +371,13 @@ where
             let pct_est_w = (pct_str.len() as f32) * (TEXT_SIZE * 0.6) + 10.0;
 
             let gutter_w = ctx.gutter_width();
-            let y_w = pct_est_w.clamp(40.0, gutter_w - 8.0);
+            let y_w = clamp_between(pct_est_w, 40.0, gutter_w - 8.0);
             let y_h = TEXT_SIZE + 6.0;
 
             let ylbl_x_right = ctx.regions.y_axis.x + gutter_w - 2.0;
             let ylbl_x = (ylbl_x_right - y_w).max(ctx.regions.y_axis.x + 2.0);
-            let ylbl_y = cy_px.clamp(
+            let ylbl_y = clamp_between(
+                cy_px,
                 plot_rect.y + y_h * 0.5,
                 plot_rect.y + plot_rect.height - y_h * 0.5,
             );
@@ -645,7 +646,7 @@ where
 
             let mut py_local = ctx.map_y(pct_label);
             let half_txt = TEXT_SIZE * 0.5;
-            py_local = py_local.clamp(half_txt, plot_height - half_txt);
+            py_local = clamp_between(py_local, half_txt, plot_height - half_txt);
 
             let is_color_dark = data::config::theme::is_dark(s.color());
             let text_color = if is_color_dark {
@@ -1268,7 +1269,7 @@ where
         for (i, tick) in ticks.iter().enumerate() {
             let mut y_local = ctx.map_y(*tick);
             let half_txt = TEXT_SIZE * 0.5;
-            y_local = y_local.clamp(half_txt, plot.height - half_txt);
+            y_local = clamp_between(y_local, half_txt, plot.height - half_txt);
 
             let right_x = ctx.gutter_width() - 4.0;
             frame.fill_text(canvas::Text {
@@ -1574,7 +1575,8 @@ where
         let label_w = est_w.clamp(100.0, 240.0);
         let label_h = TEXT_SIZE + 6.0;
 
-        let time_x = cx.clamp(
+        let time_x = clamp_between(
+            cx,
             plot_rect.x + label_w * 0.5,
             plot_rect.x + plot_rect.width - label_w * 0.5,
         );
@@ -1604,7 +1606,8 @@ where
         let gutter_right = split_x + gutter;
 
         let ylbl_x_right = gutter_right;
-        let ylbl_y = cy.clamp(
+        let ylbl_y = clamp_between(
+            cy,
             plot_rect.y + label_h * 0.5,
             plot_rect.y + plot_rect.height - label_h * 0.5,
         );
@@ -1625,6 +1628,12 @@ where
             ..Default::default()
         });
     }
+}
+
+/// `f32::clamp` panics when `low > high`, which happens here in small panes and through
+/// rounding when labels fill the whole height. `low` wins then.
+fn clamp_between(value: f32, low: f32, high: f32) -> f32 {
+    value.min(high).max(low)
 }
 
 struct EndLabel {
@@ -1673,7 +1682,7 @@ fn resolve_label_overlaps(end_labels: &mut [EndLabel], plot: Rectangle) {
         let low = if i == 0 { min_y } else { prev_y + sep };
         let high = max_y - sep * (end_labels.len() as f32 - 1.0 - i as f32);
         let target = end_labels[i].pos.y;
-        let y = target.clamp(low, high);
+        let y = clamp_between(target, low, high);
         end_labels[i].pos.y = y;
         prev_y = y;
     }
@@ -1841,4 +1850,47 @@ enum LegendMode {
 enum IconKind {
     Cog,
     Close,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn label(y: f32) -> EndLabel {
+        EndLabel {
+            pos: Point::new(0.0, y),
+            bg_color: Color::BLACK,
+            text_color: Color::WHITE,
+            pct_change: String::new(),
+            symbol: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_end_labels_fit_any_pane_height() {
+        for count in [2usize, 3, 5, 10, 20] {
+            for height in (0..4_000).map(|h| h as f32 / 10.0) {
+                for anchor in [0.0, height] {
+                    let mut labels: Vec<EndLabel> =
+                        (0..count).map(|i| label(anchor + i as f32 * 0.5)).collect();
+                    let plot = Rectangle {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 500.0,
+                        height,
+                    };
+                    resolve_label_overlaps(&mut labels, plot);
+                    assert!(labels.windows(2).all(|w| w[0].pos.y <= w[1].pos.y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_clamp_between_survives_reversed_bounds() {
+        assert_eq!(clamp_between(5.0, 0.0, 10.0), 5.0);
+        assert_eq!(clamp_between(-5.0, 0.0, 10.0), 0.0);
+        assert_eq!(clamp_between(15.0, 0.0, 10.0), 10.0);
+        assert_eq!(clamp_between(5.0, 39.65546, 39.655396), 39.65546);
+    }
 }
