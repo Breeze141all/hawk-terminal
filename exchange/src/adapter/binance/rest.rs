@@ -5,12 +5,12 @@ use super::{
     INVERSE_PERP_DOMAIN, LINEAR_PERP_DOMAIN, SPOT_DOMAIN, SPOT_LIMITER, calc_qty,
     exchange_from_market_type, get_contract_size, limiter_from_market_type,
 };
-use crate::adapter::AdapterError;
+use crate::adapter::{AdapterError, Exchange};
 use crate::limiter;
 use crate::trades::cache::{
     USE_BINARY_CACHE, decode_trades_binary, flush_intraday_trades_cache,
-    intraday_raw_trade_bin_path, raw_trade_subpath, save_intraday_trades_to_cache_buffered,
-    save_raw_trades_to_cache, slice_cached_trades,
+    intraday_raw_trade_bin_path, is_whole_day, raw_trade_subpath,
+    save_intraday_trades_to_cache_buffered, save_raw_trades_to_cache, slice_cached_trades,
 };
 use crate::trades::{TRADES_PAGE_LIMIT, TradeBatch, trim_partial_millisecond};
 use crate::{
@@ -756,23 +756,16 @@ pub async fn fetch_trades(
             from_date,
         )
         .await
-        && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
+        && is_whole_day(&cached, from_date)
     {
-        let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
-        let day_end = day_start + 86_400_000 - 1;
-        let is_full = !cached.is_empty()
-            && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
-            && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
-        if is_full {
-            let _ = crate::trades::cache::save_raw_trades_to_cache_async(
-                data_path.clone(),
-                ticker_info,
-                from_date,
-                cached.clone(),
-            )
-            .await;
-            return Ok((cached, next_day_start).into());
-        }
+        let _ = crate::trades::cache::save_raw_trades_to_cache_async(
+            data_path.clone(),
+            ticker_info,
+            from_date,
+            cached.clone(),
+        )
+        .await;
+        return Ok((cached, next_day_start).into());
     }
 
     static FAILED_VISION_DATES: std::sync::LazyLock<
@@ -934,7 +927,14 @@ pub(crate) fn parse_binance_csv_record(
     size_in_quote_ccy: bool,
 ) -> Option<Trade> {
     let time = record.get(5)?.parse::<u64>().ok()?;
-    let is_sell = record.get(6)?.parse::<bool>().ok()?;
+    // Spot archives have been in microseconds since 2025-01-01.
+    let time = if time > 100_000_000_000_000 {
+        time / 1000
+    } else {
+        time
+    };
+    // "true" in futures archives, "True" in spot ones
+    let is_sell = record.get(6)?.to_ascii_lowercase().parse::<bool>().ok()?;
     let price_f32 = str_f32_parse(record.get(1)?);
 
     let price = Price::from_f32(price_f32).round_to_min_tick(ticker_info.min_ticksize);
@@ -1000,7 +1000,9 @@ pub async fn get_hist_trades(
                             let last_t = trades.last().map(|t| t.time).unwrap_or(0);
                             let starts_near_open = first_t <= day_start + 600_000;
                             let reaches_day_end = last_t >= day_end.saturating_sub(600_000);
-                            !trades.is_empty() && (starts_near_open || reaches_day_end)
+                            !trades.is_empty()
+                                && last_t <= day_end
+                                && (starts_near_open || reaches_day_end)
                         });
 
                         if is_full {
@@ -1292,16 +1294,27 @@ pub async fn fetch_spot_klines(
     Ok(spot_klines)
 }
 
-/// Get spot symbol from perpetual ticker (e.g., BTCUSDT perp -> BTCUSDT spot)
+/// Binance spot symbol of the market a ticker trades (BTCUSDT perp, BTCUSD_PERP,
+/// BTC-USDT-SWAP, BTC_USDT and Hyperliquid's BTC all map to BTCUSDT).
 pub fn perp_to_spot_symbol(ticker: &Ticker) -> Option<String> {
-    let (symbol, market) = ticker.to_full_symbol_and_type();
-
-    match market {
-        MarketKind::LinearPerps => Some(symbol),
-        MarketKind::InversePerps => {
-            // Inverse perps like BTCUSD_PERP -> BTCUSDT for spot
-            symbol.split('_').next().map(|s| format!("{}T", s))
-        }
-        MarketKind::Spot => Some(symbol),
+    let (symbol, _) = ticker.to_full_symbol_and_type();
+    if matches!(
+        ticker.exchange,
+        Exchange::BinanceSpot | Exchange::BinanceLinear
+    ) {
+        return Some(symbol);
     }
+
+    let pair = symbol
+        .trim_end_matches("-SWAP")
+        .trim_end_matches("_PERP")
+        .replace(['-', '_'], "")
+        .to_uppercase();
+    Some(if pair.ends_with("USDT") || pair.ends_with("USDC") {
+        pair
+    } else if pair.ends_with("USD") {
+        format!("{pair}T")
+    } else {
+        format!("{pair}USDT")
+    })
 }

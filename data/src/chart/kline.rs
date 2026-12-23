@@ -1,5 +1,5 @@
 use exchange::{
-    Exchange, Kline, Timeframe, Trade,
+    Exchange, Kline, Trade,
     util::{Price, PriceStep},
 };
 use rustc_hash::FxHashMap;
@@ -10,9 +10,11 @@ use super::tpo::{SessionCluster, SessionPeriod};
 use crate::aggr::time::DataPoint;
 
 pub mod big_trades;
+pub mod footprint_cache;
 pub mod indicators;
 
 pub use big_trades::BigTradesConfig;
+pub use footprint_cache::FootprintCache;
 
 pub use indicators::adapter::{
     datapoint_to_indicator_frame, kline_to_indicator_frame, kline_to_indicator_frame_with_context,
@@ -90,6 +92,22 @@ impl KlineDataPoint {
             .add_trade(f64::from(trade.qty), trade.is_sell);
 
         self.footprint.add_trade_to_nearest_bin(trade, step);
+    }
+
+    /// Adds the part of the same candle that comes later in time.
+    pub fn append(&mut self, later: KlineDataPoint) {
+        self.kline.high = self.kline.high.max(later.kline.high);
+        self.kline.low = self.kline.low.min(later.kline.low);
+        self.kline.close = later.kline.close;
+        match later.kline.volume.buy_sell() {
+            Some((buy, sell)) => self.kline.volume.add_buy_sell(buy, sell),
+            None => self
+                .kline
+                .volume
+                .add_buy_sell(later.kline.volume.total(), 0.0),
+        }
+        self.footprint.append(later.footprint);
+        self.trades_fetched &= later.trades_fetched;
     }
 
     pub fn poc_price(&self) -> Option<Price> {
@@ -282,6 +300,32 @@ impl KlineTrades {
 
     pub fn is_empty(&self) -> bool {
         self.trades.is_empty()
+    }
+
+    /// Volume traded at all price levels.
+    pub fn total_qty(&self) -> f64 {
+        self.trades.values().map(|g| g.buy_qty + g.sell_qty).sum()
+    }
+
+    /// Adds the levels of another footprint with the same price step.
+    pub fn append(&mut self, other: KlineTrades) {
+        for (price, group) in other.trades {
+            let level = self.trades.entry(price).or_insert_with(|| GroupedTrades {
+                first_time: group.first_time,
+                ..GroupedTrades::default()
+            });
+            level.buy_qty += group.buy_qty;
+            level.sell_qty += group.sell_qty;
+            level.buy_count += group.buy_count;
+            level.sell_count += group.sell_count;
+            level.first_time = level.first_time.min(group.first_time);
+            level.last_time = level.last_time.max(group.last_time);
+        }
+        self.cached_first_time = match (self.cached_first_time, other.cached_first_time) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.cached_last_time = self.cached_last_time.max(other.cached_last_time);
     }
 
     pub fn len(&self) -> usize {
@@ -2354,67 +2398,53 @@ pub fn decode_footprint_datapoints(
     Ok(datapoints)
 }
 
-pub fn footprint_cache_path(
-    base_data_path: &Path,
-    symbol: &str,
-    timeframe: Timeframe,
-    step: PriceStep,
-    date: chrono::NaiveDate,
-) -> PathBuf {
-    let symbol_upper = symbol.to_uppercase();
-    let timeframe_str = timeframe.to_string();
-    let step_units = step.units;
-    let file_name = format!("{symbol_upper}-fp-{}.fst", date.format("%Y-%m-%d"));
-    base_data_path
-        .join("footprint")
-        .join(&symbol_upper)
-        .join(&timeframe_str)
-        .join(step_units.to_string())
-        .join(file_name)
-}
-
+/// Loads a cached day; a corrupted or incomplete file is removed.
 pub fn load_daily_footprint(path: &Path) -> Option<Vec<(u64, KlineDataPoint)>> {
-    let target_path = if path.exists() {
-        path.to_path_buf()
-    } else {
-        let bin_path = path.with_extension("bin");
-        if bin_path.exists() {
-            bin_path
-        } else {
-            return None;
+    let target_path = existing_footprint_file(path)?;
+    match read_footprint_file(&target_path) {
+        Ok(dps) => Some(dps),
+        Err(FootprintFileError::Unreadable(e)) => {
+            log::warn!("Failed to read footprint cache {target_path:?}: {e}");
+            None
         }
-    };
-    match std::fs::read(&target_path) {
-        Ok(bytes) => match decode_footprint_datapoints(&bytes) {
-            Ok(dps) => {
-                let has_empty_volume_candles = dps
-                    .iter()
-                    .any(|(_, dp)| !dp.kline.volume.is_zero() && dp.footprint.is_empty());
-                if has_empty_volume_candles {
-                    log::warn!(
-                        "Footprint cache {:?} has missing candle clusters, removing incomplete cache",
-                        target_path
-                    );
-                    let _ = std::fs::remove_file(&target_path);
-                    return None;
-                }
-                Some(dps)
-            }
-            Err(e) => {
-                log::warn!(
-                    "Corrupted footprint cache {:?}: {}, removing",
-                    target_path,
-                    e
-                );
-                let _ = std::fs::remove_file(&target_path);
-                None
-            }
-        },
-        Err(e) => {
-            log::warn!("Failed to read footprint cache {:?}: {}", target_path, e);
+        Err(FootprintFileError::Invalid(reason)) => {
+            log::warn!("Removing footprint cache {target_path:?}: {reason}");
+            let _ = std::fs::remove_file(&target_path);
             None
         }
     }
+}
+
+/// Reads a cached day without touching the file, whatever is in it.
+pub fn read_daily_footprint(path: &Path) -> Option<Vec<(u64, KlineDataPoint)>> {
+    read_footprint_file(&existing_footprint_file(path)?).ok()
+}
+
+/// `path`, or the file older versions wrote with the `.bin` extension.
+fn existing_footprint_file(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return Some(path.to_path_buf());
+    }
+    Some(path.with_extension("bin")).filter(|p| p.exists())
+}
+
+enum FootprintFileError {
+    Unreadable(std::io::Error),
+    Invalid(String),
+}
+
+fn read_footprint_file(path: &Path) -> Result<Vec<(u64, KlineDataPoint)>, FootprintFileError> {
+    let bytes = std::fs::read(path).map_err(FootprintFileError::Unreadable)?;
+    let dps = decode_footprint_datapoints(&bytes).map_err(FootprintFileError::Invalid)?;
+    let is_missing_clusters = dps
+        .iter()
+        .any(|(_, dp)| !dp.kline.volume.is_zero() && dp.footprint.is_empty());
+    if is_missing_clusters {
+        return Err(FootprintFileError::Invalid(
+            "candle clusters are missing".to_string(),
+        ));
+    }
+    Ok(dps)
 }
 
 pub fn save_daily_footprint(

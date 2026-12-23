@@ -27,7 +27,7 @@ use std::{
 use tokio::sync::Mutex;
 
 use crate::trades::cache::{
-    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, load_intraday_trades_from_cache_async,
+    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, is_whole_day, load_intraday_trades_from_cache_async,
     load_raw_trades_from_cache_async, save_intraday_trades_to_cache_async,
     save_raw_trades_to_cache_async, slice_cached_trades,
 };
@@ -1551,23 +1551,16 @@ pub async fn fetch_trades(
     if is_recent
         && let Some(cached) =
             load_intraday_trades_from_cache_async(data_path.clone(), ticker_info, from_date).await
-        && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
+        && is_whole_day(&cached, from_date)
     {
-        let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
-        let day_end = day_start + 86_400_000 - 1;
-        let is_full = !cached.is_empty()
-            && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
-            && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
-        if is_full {
-            let _ = save_raw_trades_to_cache_async(
-                data_path.clone(),
-                ticker_info,
-                from_date,
-                cached.clone(),
-            )
-            .await;
-            return Ok((cached, next_day_start));
-        }
+        let _ = save_raw_trades_to_cache_async(
+            data_path.clone(),
+            ticker_info,
+            from_date,
+            cached.clone(),
+        )
+        .await;
+        return Ok((cached, next_day_start));
     }
 
     // For Hyperliquid, try binary cache, fallback to recentTrades within 48h

@@ -5,7 +5,7 @@ use super::{
 use crate::chart::indicator::kline::KlineIndicatorImpl;
 use crate::{modal::pane::settings::study, style};
 use data::aggr::ticks::TickAggr;
-use data::aggr::time::TimeSeries;
+use data::aggr::time::{LongCandles, TimeSeries};
 use data::chart::Autoscale;
 use data::chart::alert::PriceAlert;
 use data::chart::drawing::{Drawing, DrawingKind, DrawingTool};
@@ -15,8 +15,8 @@ use data::chart::{
     KlineChartKind, ViewConfig,
     indicator::KlineIndicator,
     kline::{
-        ClusterKind, FootprintStudy, FootprintSummary, GroupedTrades, KlineDataPoint, KlineTrades,
-        NPoc, PointOfControl,
+        ClusterKind, FootprintCache, FootprintStudy, FootprintSummary, GroupedTrades,
+        KlineDataPoint, KlineTrades, NPoc, PointOfControl,
     },
     liquidation_heatmap::{LiquidationHeatmap, LiquidationHeatmapConfig, interpolate_color_themed},
 };
@@ -24,7 +24,7 @@ use data::config::theme::{composite_color, contrast_ratio};
 use data::util::{abbr_large_numbers, count_decimals};
 use exchange::util::{Price, PriceStep};
 use exchange::{
-    Kline, TickerInfo, Trade,
+    Kline, TickerInfo, Trade, Venue,
     fetcher::{FetchRange, RequestHandler},
 };
 
@@ -167,6 +167,14 @@ pub struct KlineChart {
     pub(crate) kind: KlineChartKind,
     pub(crate) config: data::chart::kline::Config,
     pub(super) request_handler: RequestHandler,
+    /// Range whose days were already looked up on disk for a weekly or monthly footprint.
+    scanned_long_range: Option<(u64, u64)>,
+    /// Past days shown from the terminal's own recording, which has pauses, until the
+    /// exchange's archive arrives. Kept so that the recording is read only once.
+    recorded_days_shown: rustc_hash::FxHashSet<chrono::NaiveDate>,
+    /// Past days without a usable footprint cache, so that files of other markets are not
+    /// read again on every update.
+    uncached_days: rustc_hash::FxHashSet<chrono::NaiveDate>,
     pub(super) study_configurator: study::Configurator<FootprintStudy>,
     pub(super) last_tick: Instant,
     pub(super) liquidation_heatmap: LiquidationHeatmap,
@@ -377,6 +385,9 @@ impl KlineChart {
                     fetching_trades: (false, Vec::new()),
                     active_trade_fetches: 0,
                     request_handler: RequestHandler::new(),
+                    scanned_long_range: None,
+                    recorded_days_shown: rustc_hash::FxHashSet::default(),
+                    uncached_days: rustc_hash::FxHashSet::default(),
                     kind: kind.clone(),
                     config,
                     study_configurator: study::Configurator::new(),
@@ -469,6 +480,9 @@ impl KlineChart {
                     fetching_trades: (false, Vec::new()),
                     active_trade_fetches: 0,
                     request_handler: RequestHandler::new(),
+                    scanned_long_range: None,
+                    recorded_days_shown: rustc_hash::FxHashSet::default(),
+                    uncached_days: rustc_hash::FxHashSet::default(),
                     kind: kind.clone(),
                     config,
                     study_configurator: study::Configurator::new(),
@@ -754,8 +768,6 @@ impl KlineChart {
                         custom_lookback,
                     )
             {
-                let (symbol, _) = self.ticker_info.ticker.to_full_symbol_and_type();
-                let base_data_path = data::data_path(None);
                 let exchange_folder = match self.ticker_info.exchange() {
                     exchange::adapter::Exchange::BinanceSpot
                     | exchange::adapter::Exchange::BinanceLinear
@@ -788,26 +800,50 @@ impl KlineChart {
                     let mut loaded_any = false;
                     let today = chrono::Utc::now().date_naive();
 
-                    let cache_symbol = if is_aggregate {
-                        format!("{symbol}-AGG")
-                    } else {
-                        symbol.clone()
-                    };
+                    let footprint_cache = FootprintCache::new(
+                        &data::data_path(None),
+                        &self.ticker_info.ticker,
+                        is_aggregate,
+                        interval,
+                        step,
+                    );
+                    let has_archive = matches!(
+                        self.ticker_info.exchange().venue(),
+                        Venue::Binance | Venue::Bybit | Venue::Okex
+                    );
+                    let can_complete_days =
+                        has_archive && exchange::fetcher::is_trade_fetch_enabled();
 
-                    while cur_d <= end_d && cur_d <= today {
-                        let cache_path = data::chart::kline::footprint_cache_path(
-                            &base_data_path,
-                            &cache_symbol,
-                            interval,
-                            step,
-                            cur_d,
-                        );
-                        if cur_d < today
-                            && cache_path.exists()
-                            && let Some(dps) = data::chart::kline::load_daily_footprint(&cache_path)
+                    // Days of a weekly or monthly candle are only parts of it: collect them all
+                    // first. That reads every day again, so one attempt per range is enough.
+                    let mut long_candles =
+                        LongCandles::is_needed(interval).then(LongCandles::default);
+                    let scan_days = long_candles.is_none()
+                        || self.scanned_long_range != Some((fetch_from, fetch_to));
+                    if long_candles.is_some() {
+                        self.scanned_long_range = Some((fetch_from, fetch_to));
+                    }
+
+                    while scan_days && cur_d <= end_d && cur_d <= today {
+                        let is_past_day = cur_d < today;
+                        let candle_volume = |time: u64| {
+                            let dp = timeseries.datapoints.get(&time)?;
+                            Some(dp.kline.volume.total())
+                        };
+                        let mut day_dps: Option<Vec<(u64, KlineDataPoint)>> = None;
+
+                        if is_past_day
+                            && long_candles.is_none()
+                            && !self.uncached_days.contains(&cur_d)
                         {
-                            timeseries.insert_preaggregated_footprint(dps);
-                            loaded_any = true;
+                            day_dps = footprint_cache.load(cur_d, candle_volume);
+                            if day_dps.is_none() {
+                                self.uncached_days.insert(cur_d);
+                            }
+                        }
+
+                        if day_dps.is_some() {
+                            // Loaded from the footprint cache
                         } else if let Some(trades) =
                             exchange::trades::cache::load_raw_trades_from_cache(
                                 &trades_data_path,
@@ -817,64 +853,83 @@ impl KlineChart {
                         {
                             let dps =
                                 data::aggr::time::aggregate_trades_for_day(&trades, interval, step);
-                            let interval_ms = interval.to_milliseconds();
-                            let expected_count =
-                                86_400_000u64.checked_div(interval_ms).unwrap_or(1) as usize;
-                            let is_day_complete = dps.len() >= expected_count
-                                && dps.iter().all(|(_, dp)| {
-                                    dp.kline.volume.is_zero() || !dp.footprint.is_empty()
-                                });
-
-                            if !dps.is_empty() {
-                                if cur_d < today && is_day_complete {
-                                    let _ =
-                                        data::chart::kline::save_daily_footprint(&cache_path, &dps);
-                                }
-                                timeseries.insert_preaggregated_footprint(dps);
-                                loaded_any = true;
+                            if is_past_day
+                                && data::aggr::time::is_complete_footprint_day(&dps, interval)
+                            {
+                                footprint_cache.save(cur_d, &dps, candle_volume);
                             }
-                        } else if let Some(trades) =
-                            exchange::trades::cache::load_intraday_trades_from_cache(
-                                &trades_data_path,
-                                &self.ticker_info,
-                                cur_d,
-                            )
+                            day_dps = Some(dps);
+                        } else if !self.recorded_days_shown.contains(&cur_d)
+                            && let Some(trades) =
+                                exchange::trades::cache::load_intraday_trades_from_cache(
+                                    &trades_data_path,
+                                    &self.ticker_info,
+                                    cur_d,
+                                )
                         {
-                            let dps =
+                            let mut dps =
                                 data::aggr::time::aggregate_trades_for_day(&trades, interval, step);
-                            if !dps.is_empty() {
-                                let interval_ms = interval.to_milliseconds();
-                                let expected_count =
-                                    86_400_000u64.checked_div(interval_ms).unwrap_or(1) as usize;
-                                let is_day_complete = dps.len() >= expected_count
-                                    && dps.iter().all(|(_, dp)| {
-                                        dp.kline.volume.is_zero() || !dp.footprint.is_empty()
-                                    });
+                            let is_whole = exchange::trades::cache::is_whole_day(&trades, cur_d);
+                            if is_past_day && !is_whole && can_complete_days {
+                                // Show what the terminal recorded, but keep asking for the
+                                // exchange's archive of the day.
+                                if long_candles.is_none() {
+                                    self.recorded_days_shown.insert(cur_d);
+                                }
+                                for (_, dp) in &mut dps {
+                                    dp.trades_fetched = false;
+                                }
+                            }
+                            if is_past_day
+                                && is_whole
+                                && data::aggr::time::is_complete_footprint_day(&dps, interval)
+                            {
+                                footprint_cache.save(cur_d, &dps, candle_volume);
+                                let _ = exchange::trades::cache::save_raw_trades_to_cache(
+                                    &trades_data_path,
+                                    &self.ticker_info,
+                                    cur_d,
+                                    &trades,
+                                );
+                            }
+                            if cur_d == today && !dps.is_empty() {
+                                self.raw_trades = exchange::trades::cache::merge_intraday_trades(
+                                    &self.raw_trades,
+                                    &trades,
+                                );
+                            }
+                            day_dps = Some(dps);
+                        }
 
-                                if cur_d < today && is_day_complete {
-                                    let _ =
-                                        data::chart::kline::save_daily_footprint(&cache_path, &dps);
-                                    let _ = exchange::trades::cache::save_raw_trades_to_cache(
-                                        &trades_data_path,
-                                        &self.ticker_info,
-                                        cur_d,
-                                        &trades,
+                        let day_dps = day_dps.filter(|dps| !dps.is_empty());
+                        match (&mut long_candles, day_dps) {
+                            (Some(long), Some(dps)) => long.add_day(dps),
+                            (Some(long), None) => {
+                                if let Some(midnight) = cur_d.and_hms_opt(0, 0, 0) {
+                                    long.skip_day(
+                                        midnight.and_utc().timestamp_millis().max(0) as u64,
+                                        interval,
                                     );
                                 }
+                            }
+                            (None, Some(dps)) => {
                                 timeseries.insert_preaggregated_footprint(dps);
-                                if cur_d == today {
-                                    self.raw_trades =
-                                        exchange::trades::cache::merge_intraday_trades(
-                                            &self.raw_trades,
-                                            &trades,
-                                        );
-                                }
                                 loaded_any = true;
                             }
+                            (None, None) => {}
                         }
+
                         match cur_d.succ_opt() {
                             Some(next_d) => cur_d = next_d,
                             None => break,
+                        }
+                    }
+
+                    if let Some(long) = long_candles {
+                        let candles = long.finish();
+                        if !candles.is_empty() {
+                            timeseries.insert_preaggregated_footprint(candles);
+                            loaded_any = true;
                         }
                     }
 
@@ -941,7 +996,7 @@ impl KlineChart {
         // priority 4, missing klines & integrity check
         if let PlotData::TimeBased(ref timeseries) = self.data_source
             && let Some(missing_keys) =
-                timeseries.check_kline_integrity(kline_earliest, kline_latest, timeframe_ms)
+                timeseries.check_kline_integrity(kline_earliest, kline_latest)
         {
             let latest = missing_keys.iter().max().unwrap_or(&visible_latest) + timeframe_ms;
             let earliest = missing_keys
@@ -952,6 +1007,7 @@ impl KlineChart {
 
             let range = FetchRange::Kline(earliest, latest);
             if let Some(action) = request_fetch(&mut self.request_handler, range) {
+                log::warn!("Requesting {} missing klines", missing_keys.len());
                 return Some(action);
             }
         }
@@ -965,6 +1021,9 @@ impl KlineChart {
 
     pub fn reset_request_handler(&mut self) {
         self.request_handler = RequestHandler::new();
+        self.scanned_long_range = None;
+        self.recorded_days_shown.clear();
+        self.uncached_days.clear();
         self.reset_fetching_trades();
     }
 
@@ -1204,11 +1263,15 @@ impl KlineChart {
             return;
         };
 
-        let (symbol, _) = self.ticker_info.ticker.to_full_symbol_and_type();
-        let base_data_path = data::data_path(None);
         let today = chrono::Utc::now().date_naive();
         let interval = timeseries.interval;
-        let step = self.chart.tick_size;
+        let footprint_cache = FootprintCache::new(
+            &data::data_path(None),
+            &self.ticker_info.ticker,
+            self.is_aggregate_footprint(),
+            interval,
+            self.chart.tick_size,
+        );
 
         let mut distinct_dates: Vec<chrono::NaiveDate> = Vec::new();
         for (&t, dp) in &timeseries.datapoints {
@@ -1240,29 +1303,16 @@ impl KlineChart {
                     .map(|(&t, dp)| (t, dp.clone()))
                     .collect();
 
-                let interval_ms = interval.to_milliseconds();
-                let expected_count = 86_400_000u64.checked_div(interval_ms).unwrap_or(1) as usize;
-
-                let is_day_complete = dps.len() >= expected_count
-                    && !dps.is_empty()
-                    && dps.iter().all(|(_, dp)| {
-                        dp.kline.volume.is_zero() || (!dp.footprint.is_empty() && dp.trades_fetched)
-                    });
+                let is_day_complete = data::aggr::time::is_complete_footprint_day(&dps, interval)
+                    && dps
+                        .iter()
+                        .all(|(_, dp)| dp.kline.volume.is_zero() || dp.trades_fetched);
 
                 if is_day_complete {
-                    let cache_symbol = if self.is_aggregate_footprint() {
-                        format!("{symbol}-AGG")
-                    } else {
-                        symbol.clone()
-                    };
-                    let cache_path = data::chart::kline::footprint_cache_path(
-                        &base_data_path,
-                        &cache_symbol,
-                        interval,
-                        step,
-                        date,
-                    );
-                    let _ = data::chart::kline::save_daily_footprint(&cache_path, &dps);
+                    footprint_cache.save(date, &dps, |time| {
+                        let dp = timeseries.datapoints.get(&time)?;
+                        Some(dp.kline.volume.total())
+                    });
                 }
             }
         }
@@ -1331,19 +1381,14 @@ impl KlineChart {
             return;
         }
         if let PlotData::TimeBased(ref mut timeseries) = self.data_source {
-            let interval_ms = timeseries.interval.to_milliseconds();
-            if let Some(nz_interval) = std::num::NonZeroU64::new(interval_ms) {
-                let interval_ms = nz_interval.get();
-                let start_bucket = (from_time / interval_ms) * interval_ms;
-                let end_bucket = (to_time.saturating_sub(1) / interval_ms) * interval_ms;
-                let mut affected_buckets = rustc_hash::FxHashSet::default();
-                let mut b = start_bucket;
-                while b <= end_bucket {
-                    affected_buckets.insert(b);
-                    b = b.saturating_add(interval_ms);
-                }
-                timeseries.rebuild_buckets_from_raw_trades(&self.raw_trades, &affected_buckets);
-            }
+            let interval = timeseries.interval;
+            let affected_buckets: rustc_hash::FxHashSet<u64> =
+                std::iter::successors(Some(interval.bucket_start(from_time)), |&bucket| {
+                    Some(interval.next_bucket_start(bucket))
+                })
+                .take_while(|&bucket| bucket < to_time)
+                .collect();
+            timeseries.rebuild_buckets_from_raw_trades(&self.raw_trades, &affected_buckets);
         }
 
         self.save_footprint_cache(false);
@@ -1378,17 +1423,12 @@ impl KlineChart {
                     tick_aggr.insert_trades(&actually_new);
                 }
                 PlotData::TimeBased(ref mut timeseries) => {
-                    let interval_ms = timeseries.interval.to_milliseconds();
-                    if interval_ms > 0 {
-                        let mut affected_buckets = rustc_hash::FxHashSet::default();
-                        for trade in &actually_new {
-                            if let Some(q) = trade.time.checked_div(interval_ms) {
-                                affected_buckets.insert(q * interval_ms);
-                            }
-                        }
-                        timeseries
-                            .rebuild_buckets_from_raw_trades(&self.raw_trades, &affected_buckets);
-                    }
+                    let interval = timeseries.interval;
+                    let affected_buckets: rustc_hash::FxHashSet<u64> = actually_new
+                        .iter()
+                        .map(|trade| interval.bucket_start(trade.time))
+                        .collect();
+                    timeseries.rebuild_buckets_from_raw_trades(&self.raw_trades, &affected_buckets);
                 }
             }
 

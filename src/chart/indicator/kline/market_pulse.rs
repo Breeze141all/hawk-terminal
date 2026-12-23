@@ -198,9 +198,9 @@ impl MarketPulseIndicator {
             .map_or(DEFAULT_INTERVAL_MS, |&previous| last - previous);
 
         let newer = (last + interval <= ctx.kline_latest)
-            .then(|| FetchRange::FundingRate(last + 1, ctx.kline_latest));
+            .then_some(FetchRange::FundingRate(last + 1, ctx.kline_latest));
         let older = (ctx.visible_earliest < first.saturating_sub(interval))
-            .then(|| FetchRange::FundingRate(ctx.prefetch_earliest, first));
+            .then_some(FetchRange::FundingRate(ctx.prefetch_earliest, first));
         [newer, older]
     }
 

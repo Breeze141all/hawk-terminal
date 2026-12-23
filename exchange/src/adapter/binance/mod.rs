@@ -671,4 +671,49 @@ invalid,row
             "{volume} from {pages} pages, the candle says {expected}"
         );
     }
+
+    #[test]
+    fn test_spot_archive_rows_with_microseconds() {
+        let spot = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceSpot),
+            0.01,
+            0.00001,
+            None,
+        );
+        let row = |time: &str, is_sell: &str| {
+            let record =
+                csv::StringRecord::from(vec!["1", "47000.00", "0.5", "1", "1", time, is_sell]);
+            parse_binance_csv_record(&record, &spot, false)
+        };
+
+        let micros = row("1798060080000123", "True").unwrap();
+        assert_eq!(micros.time, 1_798_060_080_000);
+        assert!(micros.is_sell);
+
+        let millis = row("1700000000123", "false").unwrap();
+        assert_eq!(millis.time, 1_700_000_000_123);
+        assert!(!millis.is_sell);
+    }
+
+    #[test]
+    fn test_spot_symbol_of_every_exchange_format() {
+        for (symbol, exchange) in [
+            ("BTCUSDT", Exchange::BinanceLinear),
+            ("BTCUSD_PERP", Exchange::BinanceInverse),
+            ("BTCUSDT", Exchange::BybitLinear),
+            ("BTCUSD", Exchange::BybitInverse),
+            ("BTC-USDT-SWAP", Exchange::OkexLinear),
+            ("BTC-USD-SWAP", Exchange::OkexInverse),
+            ("BTC_USDT", Exchange::MexcLinear),
+            ("BTC", Exchange::HyperliquidLinear),
+            ("BTC-USD", Exchange::CoinbaseSpot),
+        ] {
+            let ticker = Ticker::new(symbol, exchange);
+            assert_eq!(
+                perp_to_spot_symbol(&ticker).as_deref(),
+                Some("BTCUSDT"),
+                "{symbol}"
+            );
+        }
+    }
 }

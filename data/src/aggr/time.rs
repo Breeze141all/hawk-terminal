@@ -164,47 +164,20 @@ impl<D: DataPoint> TimeSeries<D> {
         }
     }
 
-    pub fn check_kline_integrity(
-        &self,
-        earliest: u64,
-        latest: u64,
-        interval: u64,
-    ) -> Option<Vec<u64>> {
-        if earliest >= latest || interval == 0 {
+    /// Open times of the candles missing between `earliest` and `latest`.
+    pub fn check_kline_integrity(&self, earliest: u64, latest: u64) -> Option<Vec<u64>> {
+        if earliest >= latest {
             return None;
         }
 
-        let mut time = earliest;
-        let mut missing_count = 0;
+        let missing_keys: Vec<u64> = std::iter::successors(Some(earliest), |&time| {
+            Some(self.interval.next_bucket_start(time))
+        })
+        .take_while(|&time| time < latest)
+        .filter(|time| !self.datapoints.contains_key(time))
+        .collect();
 
-        while time < latest {
-            if !self.datapoints.contains_key(&time) {
-                missing_count += 1;
-                break;
-            }
-            time += interval;
-        }
-
-        if missing_count > 0 {
-            let initial_cap = std::cmp::min(64, ((latest - earliest) / interval) as usize);
-            let mut missing_keys = Vec::with_capacity(initial_cap);
-            let mut time = earliest;
-
-            while time < latest {
-                if !self.datapoints.contains_key(&time) {
-                    missing_keys.push(time);
-                }
-                time += interval;
-            }
-
-            log::warn!(
-                "Integrity check failed: missing {} klines",
-                missing_keys.len()
-            );
-            return Some(missing_keys);
-        }
-
-        None
+        (!missing_keys.is_empty()).then_some(missing_keys)
     }
 }
 
@@ -274,7 +247,7 @@ impl TimeSeries<KlineDataPoint> {
         let max_trade_time = buffer.last().map(|t| t.time).unwrap_or(0);
 
         buffer.iter().for_each(|trade| {
-            let rounded_time = (trade.time / aggr_time) * aggr_time;
+            let rounded_time = self.interval.bucket_start(trade.time);
 
             updated_times.insert(rounded_time);
 
@@ -298,8 +271,8 @@ impl TimeSeries<KlineDataPoint> {
         });
 
         if aggr_time > 0 && max_trade_time >= min_trade_time && min_trade_time > 0 {
-            let start_bucket = (min_trade_time / aggr_time) * aggr_time;
-            let end_bucket = (max_trade_time / aggr_time) * aggr_time;
+            let start_bucket = self.interval.bucket_start(min_trade_time);
+            let end_bucket = self.interval.bucket_start(max_trade_time);
             let latest_ts = self.latest_timestamp();
             let tolerance = (aggr_time / 10).clamp(500, 120_000).min(aggr_time / 2);
             let now_ms = chrono::Utc::now().timestamp_millis() as u64;
@@ -318,7 +291,7 @@ impl TimeSeries<KlineDataPoint> {
                         dp.trades_fetched = true;
                     }
                 } else if dp.is_trades_coverage_complete(
-                    aggr_time,
+                    self.interval.candle_duration_ms(time),
                     self.tick_size,
                     effective_now_ms,
                 ) || no_volume
@@ -347,7 +320,7 @@ impl TimeSeries<KlineDataPoint> {
         let max_trade_time = buffer.last().map(|t| t.time).unwrap_or(0);
 
         for trade in buffer {
-            let rounded_time = (trade.time / aggr_time) * aggr_time;
+            let rounded_time = self.interval.bucket_start(trade.time);
 
             if let Some(entry) = self.datapoints.get_mut(&rounded_time) {
                 updated_times.insert(rounded_time);
@@ -358,8 +331,8 @@ impl TimeSeries<KlineDataPoint> {
         }
 
         if aggr_time > 0 && max_trade_time >= min_trade_time && min_trade_time > 0 {
-            let start_bucket = (min_trade_time / aggr_time) * aggr_time;
-            let end_bucket = (max_trade_time / aggr_time) * aggr_time;
+            let start_bucket = self.interval.bucket_start(min_trade_time);
+            let end_bucket = self.interval.bucket_start(max_trade_time);
             let latest_ts = self.latest_timestamp();
             let tolerance = (aggr_time / 10).clamp(500, 120_000).min(aggr_time / 2);
             let now_ms = exchange::clock::server_time_ms(self.exchange);
@@ -378,7 +351,7 @@ impl TimeSeries<KlineDataPoint> {
                         dp.trades_fetched = true;
                     }
                 } else if dp.is_trades_coverage_complete(
-                    aggr_time,
+                    self.interval.candle_duration_ms(time),
                     self.tick_size,
                     effective_now_ms,
                 ) || no_volume
@@ -686,11 +659,11 @@ impl TimeSeries<KlineDataPoint> {
 
         let now_ms = exchange::clock::server_time_ms(exchange);
         let today_midnight = exchange::clock::today_midnight_ms(exchange);
-        let current_candle_start = (now_ms / interval_ms) * interval_ms;
+        let current_candle_start = self.interval.bucket_start(now_ms);
         let allow_active = is_active_candle_fetch_supported(exchange);
 
-        let aligned_earliest = (visible_earliest / interval_ms) * interval_ms;
-        let aligned_latest = (visible_latest / interval_ms) * interval_ms;
+        let aligned_earliest = self.interval.bucket_start(visible_earliest);
+        let aligned_latest = self.interval.bucket_start(visible_latest);
 
         let lookback_days = custom_lookback_days
             .unwrap_or_else(exchange::fetcher::trade_history_lookback_days)
@@ -723,7 +696,7 @@ impl TimeSeries<KlineDataPoint> {
                     .next_back()
                     .unwrap_or(first_unfetched);
                 let fetch_from = first_unfetched;
-                let fetch_to = last_unfetched.saturating_add(interval_ms);
+                let fetch_to = self.interval.next_bucket_start(last_unfetched);
                 return Some((fetch_from, fetch_to));
             }
         }
@@ -740,7 +713,7 @@ impl TimeSeries<KlineDataPoint> {
             .max(cutoff_time)
             .max(earliest_datapoint)
             .min(aligned_earliest);
-        let aligned_prefetch_earliest = (prefetch_earliest / interval_ms) * interval_ms;
+        let aligned_prefetch_earliest = self.interval.bucket_start(prefetch_earliest);
         if aligned_prefetch_earliest < aligned_earliest {
             let mut past_unfetched = self
                 .datapoints
@@ -756,7 +729,7 @@ impl TimeSeries<KlineDataPoint> {
             if let Some(first_unfetched) = past_unfetched.next() {
                 let last_unfetched = past_unfetched.next_back().unwrap_or(first_unfetched);
                 let fetch_from = first_unfetched;
-                let fetch_to = last_unfetched.saturating_add(interval_ms);
+                let fetch_to = self.interval.next_bucket_start(last_unfetched);
                 return Some((fetch_from, fetch_to));
             }
         }
@@ -778,14 +751,14 @@ impl TimeSeries<KlineDataPoint> {
                 .next_back()
                 .unwrap_or(first_unfetched);
             let fetch_from = first_unfetched;
-            let fetch_to = last_unfetched.saturating_add(interval_ms);
+            let fetch_to = self.interval.next_bucket_start(last_unfetched);
             return Some((fetch_from, fetch_to));
         }
 
         // 4. Priority 4: Today's unfetched candles succeeding visible range
         let prefetch_latest = aligned_latest.saturating_add(7 * 24 * 3600 * 1000);
-        let aligned_prefetch_latest = (prefetch_latest / interval_ms) * interval_ms;
-        let future_start = aligned_latest.saturating_add(interval_ms);
+        let aligned_prefetch_latest = self.interval.bucket_start(prefetch_latest);
+        let future_start = self.interval.next_bucket_start(aligned_latest);
         if future_start <= aligned_prefetch_latest {
             let mut future_unfetched = self
                 .datapoints
@@ -800,7 +773,7 @@ impl TimeSeries<KlineDataPoint> {
             if let Some(first_unfetched) = future_unfetched.next() {
                 let last_unfetched = future_unfetched.next_back().unwrap_or(first_unfetched);
                 let fetch_from = first_unfetched;
-                let fetch_to = last_unfetched.saturating_add(interval_ms);
+                let fetch_to = self.interval.next_bucket_start(last_unfetched);
                 return Some((fetch_from, fetch_to));
             }
         }
@@ -840,6 +813,65 @@ pub fn is_active_candle_fetch_supported(exchange: Option<Exchange>) -> bool {
     )
 }
 
+const DAY_MS: u64 = 86_400_000;
+
+/// Whether `dps`, aggregated from one day of trades, can be stored as that day's footprint.
+///
+/// Candles longer than a day never can: one day holds only a part of them.
+pub fn is_complete_footprint_day(dps: &[(u64, KlineDataPoint)], interval: Timeframe) -> bool {
+    let interval_ms = interval.to_milliseconds().max(1);
+    interval_ms <= DAY_MS
+        && !dps.is_empty()
+        && dps.len() as u64 >= DAY_MS / interval_ms
+        && dps
+            .iter()
+            .all(|(_, dp)| dp.kline.volume.is_zero() || !dp.footprint.is_empty())
+}
+
+/// Weekly and monthly footprints put together from daily parts.
+#[derive(Default)]
+pub struct LongCandles {
+    parts: BTreeMap<u64, KlineDataPoint>,
+    incomplete: FxHashSet<u64>,
+}
+
+impl LongCandles {
+    pub fn is_needed(interval: Timeframe) -> bool {
+        interval.to_milliseconds() > DAY_MS
+    }
+
+    /// Adds the next day; days have to come in order.
+    pub fn add_day(&mut self, dps: Vec<(u64, KlineDataPoint)>) {
+        for (time, part) in dps {
+            match self.parts.entry(time) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(part);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    slot.get_mut().append(part);
+                }
+            }
+        }
+    }
+
+    /// No trades are stored for this day, so the candle it belongs to stays unfinished.
+    pub fn skip_day(&mut self, day_start_ms: u64, interval: Timeframe) {
+        self.incomplete.insert(interval.bucket_start(day_start_ms));
+    }
+
+    pub fn finish(self) -> Vec<(u64, KlineDataPoint)> {
+        let Self { parts, incomplete } = self;
+        parts
+            .into_iter()
+            .map(|(time, mut dp)| {
+                dp.calculate_poc();
+                dp.trades_fetched &= !incomplete.contains(&time);
+                (time, dp)
+            })
+            .collect()
+    }
+}
+
 pub fn aggregate_trades_for_day(
     trades: &[Trade],
     interval: Timeframe,
@@ -861,7 +893,7 @@ pub fn aggregate_trades_for_day(
     let mut bucket_has_gap: FxHashMap<u64, bool> = FxHashMap::default();
 
     for trade in trades {
-        let rounded_time = (trade.time / interval_ms) * interval_ms;
+        let rounded_time = interval.bucket_start(trade.time);
         let entry = map.entry(rounded_time).or_insert_with(|| KlineDataPoint {
             kline: Kline {
                 time: rounded_time,
@@ -898,12 +930,13 @@ pub fn aggregate_trades_for_day(
 
     for (&time, dp) in map.iter_mut() {
         dp.calculate_poc();
-        let candle_end = time.saturating_add(interval_ms);
+        let candle_end = interval.next_bucket_start(time);
         let is_historical_day = time < today_midnight && candle_end <= today_midnight;
         let has_internal_gap = bucket_has_gap.get(&time).copied().unwrap_or(false);
 
         if is_historical_day
-            || (!has_internal_gap && dp.is_trades_coverage_complete(interval_ms, step, now_ms))
+            || (!has_internal_gap
+                && dp.is_trades_coverage_complete(candle_end - time, step, now_ms))
         {
             dp.trades_fetched = true;
         }
@@ -2489,5 +2522,99 @@ mod tests {
 
         assert_eq!(ts.datapoints[&candle].footprint.trades.len(), 2);
         assert_eq!(ts.suggest_trade_fetch_range(candle, candle + 60_000), None);
+    }
+
+    fn trade_at(time: u64, price: f32, qty: f32) -> Trade {
+        Trade {
+            time,
+            price: Price::from_f32(price),
+            qty,
+            is_sell: false,
+        }
+    }
+
+    #[test]
+    fn test_weekly_and_monthly_trades_land_in_the_exchange_candle() {
+        // Wednesday 2026-10-14 05:00 UTC
+        let time = 1_791_954_000_000;
+        let monday = 1_791_763_200_000;
+        let first_of_month = 1_790_812_800_000;
+        let step = PriceStep::from_f32(1.0);
+
+        for (interval, open) in [(Timeframe::W1, monday), (Timeframe::MN1, first_of_month)] {
+            let trade = trade_at(time, 100.0, 1.0);
+            let day = aggregate_trades_for_day(&[trade], interval, step);
+            assert_eq!(day[0].0, open, "{interval}");
+
+            let mut ts = TimeSeries::<KlineDataPoint>::new(interval, step, &[]);
+            ts.insert_trades_or_create_bucket(&[trade]);
+            assert_eq!(ts.latest_timestamp(), Some(open), "{interval}");
+
+            ts.insert_trades_existing_buckets(&[trade]);
+            assert_eq!(ts.datapoints[&open].footprint.trades.len(), 1);
+        }
+    }
+
+    #[test]
+    fn test_weekly_footprint_adds_up_its_days() {
+        let monday = 1_791_763_200_000u64;
+        let step = PriceStep::from_f32(1.0);
+        let day = |n: u64, price: f32| {
+            let trade = trade_at(monday + n * DAY_MS + 1_000, price, 2.0);
+            aggregate_trades_for_day(&[trade], Timeframe::W1, step)
+        };
+        assert!(LongCandles::is_needed(Timeframe::W1));
+        assert!(!LongCandles::is_needed(Timeframe::D1));
+        assert!(!is_complete_footprint_day(&day(0, 100.0), Timeframe::W1));
+
+        let mut week = LongCandles::default();
+        week.add_day(day(0, 100.0));
+        week.add_day(day(1, 105.0));
+        week.add_day(day(2, 100.0));
+        let candles = week.finish();
+
+        assert_eq!(candles.len(), 1);
+        let (open, dp) = &candles[0];
+        assert_eq!(*open, monday);
+        assert_eq!(dp.kline.volume.total(), 6.0);
+        assert_eq!(dp.kline.high, Price::from_f32(105.0));
+        assert_eq!(dp.kline.close, Price::from_f32(100.0));
+        assert_eq!(dp.footprint.trades[&Price::from_f32(100.0)].buy_qty, 4.0);
+        assert_eq!(dp.poc_price(), Some(Price::from_f32(100.0)));
+
+        let mut with_a_hole = LongCandles::default();
+        with_a_hole.add_day(day(0, 100.0));
+        with_a_hole.skip_day(monday + DAY_MS, Timeframe::W1);
+        assert!(!with_a_hole.finish()[0].1.trades_fetched);
+    }
+
+    #[test]
+    fn test_integrity_check_follows_calendar_months() {
+        let step = PriceStep::from_f32(1.0);
+        let january = 1_767_225_600_000;
+        let months: Vec<u64> = std::iter::successors(Some(january), |&m| {
+            Some(Timeframe::MN1.next_bucket_start(m))
+        })
+        .take(6)
+        .collect();
+        let klines: Vec<Kline> = months
+            .iter()
+            .map(|&time| Kline {
+                time,
+                open: Price::from_f32(1.0),
+                high: Price::from_f32(1.0),
+                low: Price::from_f32(1.0),
+                close: Price::from_f32(1.0),
+                volume: exchange::VolumeSplit::Total(1.0),
+            })
+            .collect();
+
+        let mut ts = TimeSeries::<KlineDataPoint>::new(Timeframe::MN1, step, &klines);
+        assert_eq!(ts.check_kline_integrity(months[0], months[5]), None);
+        ts.datapoints.remove(&months[2]);
+        assert_eq!(
+            ts.check_kline_integrity(months[0], months[5]),
+            Some(vec![months[2]])
+        );
     }
 }

@@ -4567,3 +4567,105 @@ fn test_spot_based_indicators_keep_requesting_new_candles() {
         Some(FetchRange::FundingRate(latest + 1, now))
     );
 }
+
+#[test]
+fn test_footprint_chart_reads_only_the_cache_of_its_own_market() {
+    use exchange::adapter::Exchange;
+
+    const HOUR: u64 = 3_600_000;
+    // A symbol of its own: the data folder is shared by all tests of this process.
+    const SYMBOL: &str = "OWNCACHEUSDT";
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let current = exchange::Timeframe::H1.bucket_start(now);
+    let past_day = chrono::DateTime::from_timestamp_millis((now - 24 * HOUR) as i64)
+        .unwrap()
+        .date_naive();
+    let day_start = past_day
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis() as u64;
+    let volume = exchange::VolumeSplit::BuySell {
+        buy: 10.0,
+        sell: 0.0,
+    };
+
+    let chart_of = |exchange: Exchange| {
+        let ticker_info =
+            exchange::TickerInfo::new(exchange::Ticker::new(SYMBOL, exchange), 0.1, 0.001, None);
+        let klines: Vec<Kline> = (0..60)
+            .map(|i| {
+                let time = current - i * HOUR;
+                let tick = ticker_info.min_ticksize;
+                Kline::new(time, 100.0, 100.0, 100.0, 100.0, volume, tick)
+            })
+            .collect();
+        let kind = KlineChartKind::Footprint {
+            clusters: ClusterKind::default(),
+            scaling: ClusterScaling::default(),
+            studies: Vec::new(),
+            show_bottom_volume: false,
+            aggregate: false,
+            aggregate_exchanges: Vec::new(),
+            history_lookback_days: Some(5),
+        };
+        KlineChart::new(
+            ViewConfig::default(),
+            Basis::Time(exchange::Timeframe::H1),
+            1.0,
+            &klines,
+            Vec::new(),
+            &[],
+            ticker_info,
+            &kind,
+            None,
+        )
+    };
+    let loaded_hours = |chart: &KlineChart| match &chart.data_source {
+        PlotData::TimeBased(ts) => ts
+            .datapoints
+            .range(day_start..day_start + 24 * HOUR)
+            .filter(|(_, dp)| !dp.footprint.is_empty())
+            .count(),
+        PlotData::TickBased(_) => 0,
+    };
+
+    // Bybit has the day in its cache.
+    let mut bybit = chart_of(Exchange::BybitLinear);
+    let step = bybit.chart.tick_size;
+    let day: Vec<(u64, KlineDataPoint)> = (0..24)
+        .map(|hour| {
+            let time = day_start + hour * HOUR;
+            let trade = Trade {
+                time: time + 1,
+                is_sell: false,
+                price: Price::from_f32(100.0),
+                qty: 10.0,
+            };
+            let mut dps =
+                data::aggr::time::aggregate_trades_for_day(&[trade], exchange::Timeframe::H1, step);
+            dps.remove(0)
+        })
+        .collect();
+    FootprintCache::new(
+        &data::data_path(None),
+        &bybit.ticker_info.ticker,
+        false,
+        exchange::Timeframe::H1,
+        step,
+    )
+    .save(past_day, &day, |_| Some(10.0));
+
+    // Missing candles are requested first, footprints on the following updates.
+    let update = |chart: &mut KlineChart| {
+        for _ in 0..3 {
+            chart.invalidate(Some(Instant::now()));
+        }
+    };
+    update(&mut bybit);
+    assert_eq!(loaded_hours(&bybit), 24);
+
+    let mut binance = chart_of(Exchange::BinanceLinear);
+    update(&mut binance);
+    assert_eq!(loaded_hours(&binance), 0);
+}
