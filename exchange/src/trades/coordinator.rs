@@ -1,5 +1,5 @@
 use crate::adapter::AdapterError;
-use crate::trades::cache;
+use crate::trades::{TradeBatch, cache};
 use crate::{Ticker, TickerInfo, Trade};
 use chrono::NaiveDate;
 use rustc_hash::FxHashMap;
@@ -95,7 +95,7 @@ impl TradeCoordinator {
     /// Serializes concurrent fetches for the same instrument on the same day,
     /// checks tip freshness cooldown, re-checks shared cache before invoking adapter,
     /// and records tip freshness upon reaching the active edge.
-    pub async fn fetch_intraday<F, Fut>(
+    pub async fn fetch_intraday<F, Fut, B>(
         &self,
         ticker_info: TickerInfo,
         from_time: u64,
@@ -105,7 +105,8 @@ impl TradeCoordinator {
     ) -> Result<(Vec<Trade>, u64), AdapterError>
     where
         F: FnOnce(TickerInfo, u64, PathBuf) -> Fut,
-        Fut: Future<Output = Result<(Vec<Trade>, u64), AdapterError>>,
+        Fut: Future<Output = Result<B, AdapterError>>,
+        B: Into<TradeBatch>,
     {
         let ticker = ticker_info.ticker;
         let today_date = chrono::DateTime::from_timestamp_millis(today_midnight as i64)
@@ -153,10 +154,14 @@ impl TradeCoordinator {
         }
 
         // 3. Dispatch to exchange adapter under the per-ticker lock
-        let (trades, next_from) = dispatch_fn(ticker_info, from_time, data_path).await?;
+        let TradeBatch {
+            trades,
+            next_from,
+            has_more,
+        } = dispatch_fn(ticker_info, from_time, data_path).await?.into();
 
-        // 4. Record tip freshness if returned batch indicates end of trades (< 1000 trades)
-        if trades.len() < 1000 {
+        // 4. Record tip freshness if the source had nothing after this batch
+        if !has_more {
             let is_gap = max_cached.is_some_and(|max_t| next_from <= max_t);
             let now_ms = crate::clock::server_time_ms(Some(ticker.exchange));
             let t = trades.last().map(|t| t.time).unwrap_or(from_time);
@@ -269,6 +274,10 @@ mod tests {
     use crate::adapter::Exchange;
     use crate::util::Price;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn must_not_query(reason: &str) -> Result<TradeBatch, AdapterError> {
+        panic!("{reason}")
+    }
 
     #[tokio::test]
     async fn test_single_flight_coalescing() {
@@ -538,9 +547,7 @@ mod tests {
                 tip_time + 1,
                 temp_dir.clone(),
                 today_midnight,
-                |_, _, _| async {
-                    panic!("Must not query REST at tip within cooldown");
-                },
+                |_, _, _| must_not_query("Must not query REST at tip within cooldown"),
             )
             .await
             .unwrap();
@@ -552,9 +559,7 @@ mod tests {
                 tip_time + 1,
                 temp_dir.clone(),
                 today_midnight,
-                |_, _, _| async {
-                    panic!("Must not query REST at tip within cooldown");
-                },
+                |_, _, _| must_not_query("Must not query REST at tip within cooldown"),
             )
             .await
             .unwrap();

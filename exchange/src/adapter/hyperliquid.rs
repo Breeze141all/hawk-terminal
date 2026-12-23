@@ -1400,7 +1400,6 @@ pub async fn fetch_intraday_trades(
         .collect();
 
     trades.sort_by_key(|t| t.time);
-    trades.dedup_by(|a, b| a.time == b.time && a.price == b.price && a.qty == b.qty);
     Ok(trades)
 }
 

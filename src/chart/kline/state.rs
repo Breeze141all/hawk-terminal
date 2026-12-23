@@ -1336,13 +1336,8 @@ impl KlineChart {
                 today,
             ) && !disk_trades.is_empty()
             {
-                let mut merged = std::mem::take(&mut self.raw_trades);
-                merged.extend(disk_trades);
-                merged.sort_by_key(|t| t.time);
-                merged.dedup_by(|a, b| {
-                    a.time == b.time && a.price == b.price && (a.qty - b.qty).abs() < 1e-5
-                });
-                self.raw_trades = merged;
+                self.raw_trades =
+                    exchange::trades::cache::merge_intraday_trades(&self.raw_trades, &disk_trades);
             }
         }
     }

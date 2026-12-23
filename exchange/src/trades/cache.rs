@@ -233,31 +233,46 @@ static INTRADAY_BUFFER: LazyLock<Mutex<FxHashMap<IntradayKey, Vec<Trade>>>> =
 
 const INTRADAY_FLUSH_THRESHOLD: usize = 20_000;
 
+/// Trade size to six significant digits, as an ordered `(magnitude, digits)` key.
+///
+/// The same trade can arrive as slightly different `f32` values, because the server and the
+/// exchange paths convert contracts to coins at different precision.
+fn qty_key(qty: f32) -> (i32, i64) {
+    let qty = f64::from(qty);
+    if !qty.is_finite() || qty <= 0.0 {
+        return (i32::MIN, 0);
+    }
+    let magnitude = qty.log10().floor() as i32;
+    let digits = (qty * 10f64.powi(5 - magnitude)).round() as i64;
+    if digits >= 1_000_000 {
+        (magnitude + 1, 100_000)
+    } else {
+        (magnitude, digits)
+    }
+}
+
+/// Merges two overlapping downloads of the same tape and returns `(merged, added)`, where
+/// `added` holds the trades that were not in `existing`.
+///
+/// Trades have no id here, so a trade present in both inputs is matched by time, price, side
+/// and size. Equal trades *within* one input are separate fills (one market order often fills
+/// against several equal limit orders in the same millisecond) and are all kept: the result
+/// holds each distinct trade as many times as the input that has it most often.
 pub fn merge_intraday_trades_with_diff(
     existing: &[Trade],
     new_trades: &[Trade],
 ) -> (Vec<Trade>, Vec<Trade>) {
-    let qty_units = |q: f32| -> i64 { (q * 100_000.0).round() as i64 };
-
     let trade_cmp = |a: &Trade, b: &Trade| {
         a.time
             .cmp(&b.time)
             .then_with(|| a.price.cmp(&b.price))
             .then_with(|| a.is_sell.cmp(&b.is_sell))
-            .then_with(|| qty_units(a.qty).cmp(&qty_units(b.qty)))
-    };
-
-    let trade_eq = |a: &mut Trade, b: &mut Trade| {
-        a.time == b.time
-            && a.price == b.price
-            && a.is_sell == b.is_sell
-            && qty_units(a.qty) == qty_units(b.qty)
+            .then_with(|| qty_key(a.qty).cmp(&qty_key(b.qty)))
     };
 
     if existing.is_empty() {
         let mut res = new_trades.to_vec();
         res.sort_by(trade_cmp);
-        res.dedup_by(trade_eq);
         let diff = res.clone();
         return (res, diff);
     }
@@ -270,13 +285,11 @@ pub fn merge_intraday_trades_with_diff(
     } else {
         let mut s = existing.to_vec();
         s.sort_by(trade_cmp);
-        s.dedup_by(trade_eq);
         std::borrow::Cow::Owned(s)
     };
 
     let mut sorted_new = new_trades.to_vec();
     sorted_new.sort_by(trade_cmp);
-    sorted_new.dedup_by(trade_eq);
 
     let last_existing = &sorted_existing[sorted_existing.len() - 1];
     let first_new = &sorted_new[0];
@@ -921,5 +934,47 @@ mod tests {
     fn test_decode_trades_binary_rejects_truncated_input() {
         assert!(decode_trades_binary(&[]).is_err());
         assert!(decode_trades_binary(&[1, 2, 3]).is_err());
+    }
+
+    fn fill(time: u64, price: f32, qty: f32) -> Trade {
+        Trade {
+            time,
+            price: Price::from_f32(price),
+            qty,
+            is_sell: false,
+        }
+    }
+
+    #[test]
+    fn test_merge_keeps_equal_fills_of_one_order() {
+        // One market order filled against three equal limit orders in the same millisecond.
+        let page = [
+            fill(1, 100.0, 0.5),
+            fill(1, 100.0, 0.5),
+            fill(1, 100.0, 0.5),
+        ];
+        let (merged, added) = merge_intraday_trades_with_diff(&[], &page);
+        assert_eq!((merged.len(), added.len()), (3, 3));
+
+        // Downloading the same page again adds nothing.
+        let (again, added) = merge_intraday_trades_with_diff(&merged, &page);
+        assert_eq!((again.len(), added.len()), (3, 0));
+
+        // The live stream caught one of the fills, the download brings the other two.
+        let (merged, added) =
+            merge_intraday_trades_with_diff(&[fill(1, 100.0, 0.5), fill(2, 101.0, 1.0)], &page);
+        assert_eq!((merged.len(), added.len()), (4, 2));
+    }
+
+    #[test]
+    fn test_merge_matches_sizes_that_differ_only_by_rounding() {
+        for qty in [0.000_000_12_f32, 0.009_99, 1.0, 123.456, 99_999.97] {
+            let nudged = f32::from_bits(qty.to_bits() + 1);
+            let merged = merge_intraday_trades(&[fill(1, 100.0, qty)], &[fill(1, 100.0, nudged)]);
+            assert_eq!(merged.len(), 1, "qty {qty}");
+        }
+        let tiny =
+            merge_intraday_trades(&[fill(1, 100.0, 0.000_001)], &[fill(1, 100.0, 0.000_002)]);
+        assert_eq!(tiny.len(), 2);
     }
 }

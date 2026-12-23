@@ -858,11 +858,11 @@ impl KlineChart {
                                 }
                                 timeseries.insert_preaggregated_footprint(dps);
                                 if cur_d == today {
-                                    self.raw_trades.extend(trades);
-                                    self.raw_trades.sort_by_key(|t| t.time);
-                                    self.raw_trades.dedup_by(|a, b| {
-                                        a.time == b.time && a.price == b.price && a.qty == b.qty
-                                    });
+                                    self.raw_trades =
+                                        exchange::trades::cache::merge_intraday_trades(
+                                            &self.raw_trades,
+                                            &trades,
+                                        );
                                 }
                                 loaded_any = true;
                             }

@@ -1058,7 +1058,6 @@ pub async fn get_hist_trades(
         }
 
         trades.sort_by_key(|t| t.time);
-        trades.dedup_by(|a, b| a.time == b.time && a.price == b.price && a.qty == b.qty);
         Ok(trades)
     })
     .await

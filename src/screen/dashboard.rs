@@ -1387,8 +1387,11 @@ impl Dashboard {
                     } = stream_type
                     {
                         pane_state.insert_hist_klines(req_id, timeframe, ticker_info, &data);
-                        triggered =
-                            data::AlertStore::check_offline_klines(&ticker_info.ticker, timeframe, &data);
+                        triggered = data::AlertStore::check_offline_klines(
+                            &ticker_info.ticker,
+                            timeframe,
+                            &data,
+                        );
                     }
                 }
 
