@@ -471,12 +471,12 @@ pub async fn fetch_ticker_prices(
                     .ok_or_else(|| AdapterError::ParseError("Missing riseFallRate".to_string()))?
                     as f32;
 
-                let volume_24 = item["volume24"]
+                let turnover = item["amount24"]
                     .as_f64()
-                    .ok_or_else(|| AdapterError::ParseError("Missing volume24".to_string()))?
+                    .ok_or_else(|| AdapterError::ParseError("Missing amount24".to_string()))?
                     as f32;
 
-                let volume_in_usd = volume_24 * last_price;
+                let volume_in_usd = turnover_in_usd(turnover, last_price, market_type);
                 let daily_price_chg = rise_fall_rate * 100.0;
 
                 let ticker_stats = TickerStats {
@@ -503,12 +503,18 @@ struct FuturesApiResponse {
 #[allow(dead_code)]
 struct KlineSpot {
     open_ts: u64,
+    #[serde(deserialize_with = "crate::de_string_to_f32")]
     open: f32,
+    #[serde(deserialize_with = "crate::de_string_to_f32")]
     high: f32,
+    #[serde(deserialize_with = "crate::de_string_to_f32")]
     low: f32,
+    #[serde(deserialize_with = "crate::de_string_to_f32")]
     close: f32,
+    #[serde(deserialize_with = "crate::de_string_to_f32")]
     vol: f32,
     close_ts: u64,
+    #[serde(deserialize_with = "crate::de_string_to_f32")]
     asset_vol: f32,
 }
 
@@ -575,7 +581,7 @@ pub async fn fetch_klines(
                         kline.vol
                     };
                     Kline::new(
-                        kline.close_ts,
+                        kline.open_ts,
                         kline.open,
                         kline.high,
                         kline.low,
@@ -656,7 +662,44 @@ pub async fn fetch_klines(
     klines_result
 }
 
-pub async fn fetch_depth_snapshot(symbol: &str) -> Result<DepthPayload, AdapterError> {
+/// Futures turnover comes in the settlement coin: USDT for linear contracts, the base coin
+/// for inverse ones. (`volume24` counts contracts, which are 0.0001 BTC for BTC_USDT.)
+fn turnover_in_usd(turnover: f32, last_price: f32, market_type: MarketKind) -> f32 {
+    match market_type {
+        MarketKind::InversePerps => turnover * last_price,
+        MarketKind::LinearPerps | MarketKind::Spot => turnover,
+    }
+}
+
+/// Converts order book sizes from contracts.
+#[derive(Clone, Copy)]
+struct ContractScale {
+    contract_size: f32,
+    size_in_quote_ccy: bool,
+}
+
+impl ContractScale {
+    fn order(self, price: f32, contracts: f32) -> DeOrder {
+        let qty = contracts * self.contract_size;
+        DeOrder {
+            price,
+            qty: if self.size_in_quote_ccy {
+                qty * price
+            } else {
+                qty
+            },
+        }
+    }
+
+    fn orders(self, levels: &[DeOrder]) -> Vec<DeOrder> {
+        levels.iter().map(|x| self.order(x.price, x.qty)).collect()
+    }
+}
+
+async fn fetch_depth_snapshot(
+    symbol: &str,
+    scale: ContractScale,
+) -> Result<DepthPayload, AdapterError> {
     let url = format!("{FETCH_DOMAIN}/v1/contract/depth/{symbol}?limit=1000");
     let response_text =
         http_request_with_limiter(&url, &MEXC_LIMITER, 1, Some(Method::GET), None).await?;
@@ -669,8 +712,8 @@ pub async fn fetch_depth_snapshot(symbol: &str) -> Result<DepthPayload, AdapterE
     Ok(DepthPayload {
         last_update_id: snapshot.data.version,
         time: snapshot.data.timestamp,
-        bids: snapshot.data.bids,
-        asks: snapshot.data.asks,
+        bids: scale.orders(&snapshot.data.bids),
+        asks: scale.orders(&snapshot.data.asks),
     })
 }
 
@@ -786,6 +829,11 @@ pub fn connect_market_stream(
         let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
         let contract_size = ticker_info.effective_contract_size().unwrap_or(1.0);
 
+        let scale = ContractScale {
+            contract_size,
+            size_in_quote_ccy,
+        };
+
         let mut ping_interval = tokio::time::interval(Duration::from_secs(PING_INTERVAL_SECS));
         let mut snapshot_time: u64 = 0;
 
@@ -822,7 +870,7 @@ pub fn connect_market_stream(
                             }
 
                             // Pull initial depth snapshot via REST
-                            if let Ok(snapshot) = fetch_depth_snapshot(&symbol_str).await {
+                            if let Ok(snapshot) = fetch_depth_snapshot(&symbol_str, scale).await {
                                 snapshot_time = snapshot.time;
                                 orderbook.update(
                                     DepthUpdate::Snapshot(snapshot),
@@ -858,7 +906,7 @@ pub fn connect_market_stream(
                                                 StreamData::Subscription(stream_name) => {
                                                     if stream_name == "depth"
                                                         && snapshot_time == 0
-                                                        && let Ok(snapshot) = fetch_depth_snapshot(&symbol_str).await
+                                                        && let Ok(snapshot) = fetch_depth_snapshot(&symbol_str, scale).await
                                                     {
                                                         snapshot_time = snapshot.time;
                                                         orderbook.update(
@@ -895,26 +943,12 @@ pub fn connect_market_stream(
                                                         bids: de_depth
                                                             .bids
                                                             .iter()
-                                                            .map(|x| DeOrder {
-                                                                price: x.price,
-                                                                qty: if size_in_quote_ccy {
-                                                                    x.qty * contract_size * x.price
-                                                                } else {
-                                                                    x.qty * contract_size
-                                                                },
-                                                            })
+                                                            .map(|x| scale.order(x.price, x.qty))
                                                             .collect(),
                                                         asks: de_depth
                                                             .asks
                                                             .iter()
-                                                            .map(|x| DeOrder {
-                                                                price: x.price,
-                                                                qty: if size_in_quote_ccy {
-                                                                    x.qty * contract_size * x.price
-                                                                } else {
-                                                                    x.qty * contract_size
-                                                                },
-                                                            })
+                                                            .map(|x| scale.order(x.price, x.qty))
                                                             .collect(),
                                                     };
 
@@ -1335,5 +1369,71 @@ mod tests {
         let truncated = br#"{"channel":"push.deal","data":"#;
         let res_trunc = feed_de(truncated, None, MarketKind::LinearPerps);
         assert!(matches!(res_trunc, Err(AdapterError::ParseError(_))));
+    }
+
+    #[test]
+    fn test_order_book_sizes_are_converted_from_contracts() {
+        let base = ContractScale {
+            contract_size: 0.0001,
+            size_in_quote_ccy: false,
+        };
+        let snapshot = base.orders(&[DeOrder {
+            price: 47_008.7,
+            qty: 365_713.0,
+        }]);
+        assert!((snapshot[0].qty - 36.5713).abs() < 1e-3);
+        // Snapshot and updates agree on the unit.
+        assert_eq!(snapshot[0].qty, base.order(47_008.7, 365_713.0).qty);
+
+        let quote = ContractScale {
+            size_in_quote_ccy: true,
+            ..base
+        };
+        assert!((quote.order(50_000.0, 10_000.0).qty - 50_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_futures_turnover_in_usd() {
+        assert_eq!(
+            turnover_in_usd(3.85e9, 47_007.1, MarketKind::LinearPerps),
+            3.85e9
+        );
+        assert_eq!(
+            turnover_in_usd(500.0, 47_000.0, MarketKind::InversePerps),
+            23_500_000.0
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "network: compares MEXC spot candles with live Binance ones"]
+    async fn test_spot_candles_match_the_market_minute_by_minute() {
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let range = Some((now - 120 * 60_000, now - 5 * 60_000));
+        let info =
+            |exchange| TickerInfo::new(Ticker::new("BTCUSDT", exchange), 0.01, 0.00001, None);
+        let mexc = fetch_klines(info(Exchange::MexcSpot), Timeframe::M1, range)
+            .await
+            .unwrap();
+        let binance = crate::adapter::binance::fetch_klines(
+            info(Exchange::BinanceSpot),
+            Timeframe::M1,
+            range,
+        )
+        .await
+        .unwrap();
+
+        // The right time offset is the one with the smallest difference between closes.
+        let distance = |shift: i64| -> f32 {
+            mexc.iter()
+                .filter_map(|m| {
+                    let time = m.time.checked_add_signed(shift)?;
+                    let b = binance.iter().find(|b| b.time == time)?;
+                    Some((m.close.to_f32() - b.close.to_f32()).abs())
+                })
+                .sum()
+        };
+        assert!(mexc.len() > 60);
+        assert!(distance(0) < distance(-60_000));
+        assert!(distance(0) < distance(60_000));
     }
 }

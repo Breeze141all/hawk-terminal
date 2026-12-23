@@ -679,9 +679,10 @@ impl Exchange {
 
     pub fn supports_kline_timeframe(&self, tf: Timeframe) -> bool {
         match self.venue() {
-            Venue::Binance | Venue::Bybit | Venue::Hyperliquid | Venue::Okex | Venue::Coinbase => {
+            Venue::Binance | Venue::Bybit | Venue::Hyperliquid | Venue::Okex => {
                 Timeframe::KLINE.contains(&tf)
             }
+            Venue::Coinbase => coinbase::timeframe_to_seconds(tf).is_some(),
             Venue::Mexc => {
                 Timeframe::KLINE.contains(&tf)
                     && !matches!(tf, Timeframe::M3 | Timeframe::H2 | Timeframe::H12)
