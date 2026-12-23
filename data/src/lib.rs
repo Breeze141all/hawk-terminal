@@ -422,11 +422,16 @@ fn copy_dir_all_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Where `path_name` lies in a data folder chosen by the user.
+fn path_in(folder: &Path, path_name: Option<&str>) -> PathBuf {
+    path_name.map_or_else(|| folder.to_path_buf(), |name| folder.join(name))
+}
+
 pub fn data_path(path_name: Option<&str>) -> PathBuf {
     if let Ok(path) =
         std::env::var("HAWK_DATA_PATH").or_else(|_| std::env::var("FLOWSURFACE_DATA_PATH"))
     {
-        PathBuf::from(path)
+        path_in(Path::new(&path), path_name)
     } else if let Some(test_dir) = cargo_test_data_dir() {
         match path_name {
             Some(path_name) => test_dir.join(path_name),
@@ -566,6 +571,16 @@ mod tests {
         // Tests used to load and save the user's real drawings.json/alerts.json.
         let path = data_path(Some(DRAWINGS_PATH));
         assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+    }
+
+    #[test]
+    fn test_files_keep_their_names_in_a_chosen_data_folder() {
+        let folder = Path::new("hawk-data");
+        assert_eq!(path_in(folder, None), folder);
+        assert_eq!(
+            path_in(folder, Some(DRAWINGS_PATH)),
+            folder.join(DRAWINGS_PATH)
+        );
     }
 
     #[test]
