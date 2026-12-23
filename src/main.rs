@@ -1901,31 +1901,31 @@ fn catch_up_offline_alerts_task() -> Task<Message> {
             let mut all_triggered = Vec::new();
 
             for (ticker, (start_time, _)) in unique_tickers {
-                let duration_ms = now.saturating_sub(start_time);
-                let timeframe = if duration_ms > 24 * 60 * 60 * 1000 {
-                    exchange::Timeframe::H1
-                } else {
-                    exchange::Timeframe::M1
-                };
-
-                let ticker_info = exchange::TickerInfo::new(ticker, 0.1, 0.001, None);
-                match exchange::adapter::fetch_klines(
-                    ticker_info,
-                    timeframe,
-                    Some((start_time, now)),
-                )
-                .await
+                // The finest tick keeps the prices of cheap coins intact.
+                let ticker_info = exchange::TickerInfo::new(ticker, 1e-8, 0.001, None);
+                let mut scanned_all = true;
+                for (timeframe, from, to) in
+                    data::chart::alert::offline_scan_ranges(start_time, now)
                 {
-                    Ok(klines) => {
-                        let triggered = data::AlertStore::check_offline_klines(&ticker, &klines);
-                        all_triggered.extend(triggered);
+                    match exchange::adapter::fetch_klines(ticker_info, timeframe, Some((from, to)))
+                        .await
+                    {
+                        Ok(klines) => {
+                            all_triggered.extend(data::AlertStore::check_offline_klines(
+                                &ticker, timeframe, &klines,
+                            ));
+                        }
+                        Err(e) => {
+                            scanned_all = false;
+                            log::warn!(
+                                "Failed to fetch offline klines for {}: {e:?}",
+                                ticker.display_symbol_and_type().0
+                            );
+                        }
                     }
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to fetch offline klines for {}: {e:?}",
-                            ticker.display_symbol_and_type().0
-                        );
-                    }
+                }
+                if scanned_all {
+                    data::AlertStore::mark_checked(&ticker, now);
                 }
             }
 

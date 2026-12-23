@@ -1388,7 +1388,7 @@ impl Dashboard {
                     {
                         pane_state.insert_hist_klines(req_id, timeframe, ticker_info, &data);
                         triggered =
-                            data::AlertStore::check_offline_klines(&ticker_info.ticker, &data);
+                            data::AlertStore::check_offline_klines(&ticker_info.ticker, timeframe, &data);
                     }
                 }
 
@@ -1543,10 +1543,13 @@ impl Dashboard {
                     match &mut pane_state.content {
                         pane::Content::Kline { chart: Some(c), .. } => {
                             let prev_p = c.current_price().unwrap_or(kline.close.to_f32_lossy());
+                            let (low_p, high_p) = data::chart::alert::unseen_extremes(
+                                c.known_kline(kline.time).as_ref(),
+                                prev_p,
+                                kline,
+                            );
                             c.update_latest_kline(kline);
                             let cur_p = kline.close.to_f32_lossy();
-                            let low_p = kline.low.to_f32_lossy();
-                            let high_p = kline.high.to_f32_lossy();
                             let symbol = c.ticker_info.ticker.display_symbol_and_type().0;
                             let triggered = data::AlertStore::check_price_triggers_range(
                                 &symbol, prev_p, low_p, high_p, cur_p,

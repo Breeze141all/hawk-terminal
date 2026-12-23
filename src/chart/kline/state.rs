@@ -66,6 +66,8 @@ impl KlineChart {
     pub fn update_alert_price(&mut self, id: uuid::Uuid, new_price: f32) {
         if let Some(alert) = self.alerts.iter_mut().find(|a| a.id == id) {
             alert.target_price = new_price;
+            alert.last_checked_time = Some(chrono::Utc::now().timestamp_millis() as u64);
+            alert.initial_price = None;
         }
         self.invalidate_all();
     }
@@ -811,6 +813,7 @@ impl KlineChart {
                 AlertStatus::Muted | AlertStatus::Triggered => {
                     alert.triggered_at = None;
                     alert.last_checked_time = Some(now);
+                    alert.initial_price = None;
                     AlertStatus::Active
                 }
             };

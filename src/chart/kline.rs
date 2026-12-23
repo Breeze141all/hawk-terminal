@@ -629,6 +629,18 @@ impl KlineChart {
             .map(|p| p.price().to_f32_lossy())
     }
 
+    /// The candle at `time` as the chart knows it now, or its latest one if `time` is newer.
+    pub fn known_kline(&self, time: u64) -> Option<Kline> {
+        match &self.data_source {
+            PlotData::TimeBased(ts) => ts
+                .datapoints
+                .range(..=time)
+                .next_back()
+                .map(|(_, dp)| dp.kline),
+            PlotData::TickBased(_) => None,
+        }
+    }
+
     fn missing_data_task(&mut self) -> Option<Action> {
         let (timeframe_ms, is_empty, kline_range) = match &self.data_source {
             PlotData::TimeBased(ts) => (
