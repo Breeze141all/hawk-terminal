@@ -4375,10 +4375,6 @@ fn test_all_kline_indicators_configurable_and_apply_settings() {
         data::chart::kline::CvdMarketScope::Chart
     );
     assert_eq!(
-        default_cfg.cvd_exchange_source,
-        data::chart::kline::CvdExchangeSource::Chart
-    );
-    assert_eq!(
         default_cfg.cvd_reset_period,
         data::chart::kline::CvdResetPeriod::None
     );
@@ -4427,7 +4423,6 @@ fn test_all_kline_indicators_configurable_and_apply_settings() {
     config.cvd_reset_daily = true;
     config.cvd_reset_period = data::chart::kline::CvdResetPeriod::Weekly;
     config.cvd_market_scope = data::chart::kline::CvdMarketScope::Dual;
-    config.cvd_exchange_source = data::chart::kline::CvdExchangeSource::Binance;
     config.cvd_style = data::chart::kline::CvdStyle::Histogram;
     config.cvd_color = TpoElementColor::Amber;
     config.cvd_secondary_color = TpoElementColor::Purple;
@@ -4468,4 +4463,107 @@ fn test_empty_chart_asks_for_candles_once_and_backs_off_after_a_failure() {
 
     chart.fail_request(req_id, "offline");
     assert_eq!(requested(&mut chart), None);
+}
+
+#[test]
+fn test_cvd_market_scopes_use_the_spot_candles_the_chart_receives() {
+    use crate::chart::indicator::kline::cvd::{CvdIndicator, CvdPoint};
+    use data::chart::kline::CvdMarketScope;
+
+    let time = 1_798_000_200_000u64;
+    let point = |scope: CvdMarketScope, deliver_spot: bool| -> Option<CvdPoint> {
+        let mut chart = make_test_chart();
+        let futures = Kline::new(
+            time,
+            100.0,
+            101.0,
+            99.0,
+            100.0,
+            exchange::VolumeSplit::BuySell {
+                buy: 500.0,
+                sell: 100.0,
+            },
+            chart.ticker_info.min_ticksize,
+        );
+        chart.insert_hist_klines(uuid::Uuid::new_v4(), &[futures]);
+        chart.config.cvd_market_scope = scope;
+        chart.toggle_indicator(KlineIndicator::Cvd);
+        if deliver_spot {
+            // 40 traded, 10 of it bought: delta -20
+            let spot = exchange::SpotKline::with_volumes(time, 100.0, 40.0, 10.0);
+            chart.insert_spot_klines(None, &[spot]);
+        }
+        chart.indicators[KlineIndicator::Cvd]
+            .as_ref()
+            .and_then(|indi| indi.as_any())
+            .and_then(|any| any.downcast_ref::<CvdIndicator>())
+            .and_then(|cvd| cvd.data.get(&time).copied())
+    };
+
+    assert_eq!(point(CvdMarketScope::Chart, false).unwrap().delta, 400.0);
+    assert_eq!(point(CvdMarketScope::Futures, true).unwrap().delta, 400.0);
+    assert_eq!(point(CvdMarketScope::Spot, true).unwrap().delta, -20.0);
+    assert_eq!(point(CvdMarketScope::Combined, true).unwrap().delta, 380.0);
+    let dual = point(CvdMarketScope::Dual, true).unwrap();
+    assert_eq!((dual.delta, dual.secondary_delta), (-20.0, Some(400.0)));
+
+    // Without spot data nothing is drawn, rather than futures under a spot label.
+    assert_eq!(point(CvdMarketScope::Spot, false), None);
+}
+
+#[test]
+fn test_spot_based_indicators_keep_requesting_new_candles() {
+    use crate::chart::indicator::kline::{FetchCtx, make_empty};
+    use exchange::fetcher::FetchRange;
+
+    const TF: u64 = 300_000;
+    let chart = make_test_chart();
+    let latest = 1_798_000_200_000u64;
+    let ctx = |kline_latest: u64| FetchCtx {
+        main_chart: &chart.chart,
+        timeframe: exchange::Timeframe::M5,
+        visible_earliest: latest,
+        kline_latest,
+        prefetch_earliest: latest,
+    };
+    let kline = |time: u64| {
+        Kline::new(
+            time,
+            100.0,
+            101.0,
+            99.0,
+            100.0,
+            exchange::VolumeSplit::Total(1.0),
+            chart.ticker_info.min_ticksize,
+        )
+    };
+
+    for which in [KlineIndicator::CvdDivergence, KlineIndicator::MarketPulse] {
+        let mut indi = make_empty(which);
+        indi.on_insert_klines(&[kline(latest)]);
+        indi.on_funding_rates(&[exchange::FundingRate {
+            time: latest,
+            rate: 0.0001,
+        }]);
+        indi.on_spot_klines(&[exchange::SpotKline::with_volumes(latest, 100.0, 40.0, 10.0)]);
+
+        assert_eq!(
+            indi.fetch_range(&ctx(latest + 6 * TF)),
+            Some(FetchRange::SpotKline(latest - TF, latest + 6 * TF)),
+            "{which}"
+        );
+    }
+
+    // The next funding settlement is requested as well.
+    let mut pulse = make_empty(KlineIndicator::MarketPulse);
+    pulse.on_insert_klines(&[kline(latest)]);
+    pulse.on_funding_rates(&[exchange::FundingRate {
+        time: latest,
+        rate: 0.0001,
+    }]);
+    let now = latest + 9 * 3_600_000;
+    assert_eq!(
+        pulse.fetch_range(&ctx(now)),
+        Some(FetchRange::FundingRate(latest + 1, now))
+    );
 }

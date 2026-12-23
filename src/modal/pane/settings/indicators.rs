@@ -750,15 +750,6 @@ pub(super) fn indicator_settings_section<'a>(
                             Message::VisualConfigChanged(pane, VisualConfig::Kline(new_cfg), false)
                         },
                     );
-                    let exchange_list = pick_list(
-                        data::chart::kline::CvdExchangeSource::ALL,
-                        Some(cfg.cvd_exchange_source),
-                        move |ex| {
-                            let mut new_cfg = cfg;
-                            new_cfg.cvd_exchange_source = ex;
-                            Message::VisualConfigChanged(pane, VisualConfig::Kline(new_cfg), false)
-                        },
-                    );
                     let reset_list = pick_list(
                         data::chart::kline::CvdResetPeriod::ALL,
                         Some(cfg.cvd_reset_period),
@@ -816,12 +807,6 @@ pub(super) fn indicator_settings_section<'a>(
                         row![
                             text("Market Scope").size(12).width(Length::Fill),
                             scope_list
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        row![
-                            text("Exchange Source").size(12).width(Length::Fill),
-                            exchange_list
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),

@@ -2,7 +2,10 @@ use crate::chart::{
     Caches, Message, ViewState,
     indicator::{
         indicator_row,
-        kline::{FetchCtx, KlineIndicatorImpl},
+        kline::{
+            FetchCtx, KlineIndicatorImpl,
+            refill::{self, Rotation},
+        },
         plot::{
             PlotTooltip,
             bar::{BarClass, BarPlot, Baseline},
@@ -15,7 +18,7 @@ use crate::chart::{
 use chrono::{Datelike, TimeZone, Utc};
 use data::chart::{
     PlotData,
-    kline::{CvdExchangeSource, CvdMarketScope, CvdResetPeriod, CvdStyle, KlineDataPoint},
+    kline::{CvdMarketScope, CvdResetPeriod, CvdStyle, KlineDataPoint},
 };
 use data::util::format_with_commas;
 use exchange::fetcher::FetchRange;
@@ -38,7 +41,6 @@ pub struct CvdIndicator {
     cache: Caches,
     pub data: BTreeMap<u64, CvdPoint>,
     market_scope: CvdMarketScope,
-    exchange_source: CvdExchangeSource,
     reset_period: CvdResetPeriod,
     style: CvdStyle,
     color: Option<iced::Color>,
@@ -50,7 +52,7 @@ pub struct CvdIndicator {
     chart_pairs: BTreeMap<u64, VolumeSplit>,
     /// Spot kline raw deltas: time -> (buy, sell, close)
     spot_pairs: BTreeMap<u64, (f32, f32, f32)>,
-    spot_data_requested: bool,
+    rotation: Rotation,
 }
 
 impl CvdIndicator {
@@ -59,7 +61,6 @@ impl CvdIndicator {
             cache: Caches::default(),
             data: BTreeMap::new(),
             market_scope: CvdMarketScope::Chart,
-            exchange_source: CvdExchangeSource::Chart,
             reset_period: CvdResetPeriod::None,
             style: CvdStyle::Line,
             color: None,
@@ -69,7 +70,7 @@ impl CvdIndicator {
             show_tooltip: true,
             chart_pairs: BTreeMap::new(),
             spot_pairs: BTreeMap::new(),
-            spot_data_requested: false,
+            rotation: Rotation::default(),
         }
     }
 
@@ -107,14 +108,33 @@ impl CvdIndicator {
         }
     }
 
+    fn needs_spot(&self) -> bool {
+        matches!(
+            self.market_scope,
+            CvdMarketScope::Spot | CvdMarketScope::Combined | CvdMarketScope::Dual
+        )
+    }
+
     pub fn recalculate(&mut self) {
         self.data.clear();
+
+        // A line that includes the spot market starts where spot data starts; before that it
+        // would show futures alone under a spot label.
+        let earliest = if self.needs_spot() {
+            match self.spot_pairs.keys().next() {
+                Some(&first) => first,
+                None => return,
+            }
+        } else {
+            0
+        };
 
         let mut timestamps: Vec<u64> = self
             .chart_pairs
             .keys()
             .chain(self.spot_pairs.keys())
             .copied()
+            .filter(|&time| time >= earliest)
             .collect();
         timestamps.sort_unstable();
         timestamps.dedup();
@@ -180,19 +200,14 @@ impl CvdIndicator {
                     );
                 }
                 CvdMarketScope::Spot => {
-                    let (delta_f64, delta, buy, sell) = if self.spot_pairs.is_empty() {
-                        (chart_delta_f64, chart_delta, chart_buy, chart_sell)
-                    } else {
-                        (f64::from(spot_delta), spot_delta, spot_buy, spot_sell)
-                    };
-                    cum_primary += delta_f64;
+                    cum_primary += f64::from(spot_delta);
                     self.data.insert(
                         time,
                         CvdPoint {
                             cvd: cum_primary as f32,
-                            delta,
-                            buy_vol: buy.max(0.0),
-                            sell_vol: sell.max(0.0),
+                            delta: spot_delta,
+                            buy_vol: spot_buy.max(0.0),
+                            sell_vol: spot_sell.max(0.0),
                             secondary_cvd: None,
                             secondary_delta: None,
                         },
@@ -360,11 +375,9 @@ impl Default for CvdIndicator {
 impl KlineIndicatorImpl for CvdIndicator {
     fn apply_config(&mut self, config: &data::chart::kline::Config) {
         let scope_changed = self.market_scope != config.cvd_market_scope;
-        let ex_changed = self.exchange_source != config.cvd_exchange_source;
         let prev_reset = self.reset_period;
 
         self.market_scope = config.cvd_market_scope;
-        self.exchange_source = config.cvd_exchange_source;
         self.reset_period = if config.cvd_reset_period != CvdResetPeriod::None {
             config.cvd_reset_period
         } else if config.cvd_reset_daily {
@@ -386,10 +399,7 @@ impl KlineIndicatorImpl for CvdIndicator {
         self.show_zero_line = config.cvd_show_zero_line;
         self.show_tooltip = config.cvd_show_tooltip;
 
-        if scope_changed || ex_changed || reset_changed {
-            if scope_changed {
-                self.spot_data_requested = false;
-            }
+        if scope_changed || reset_changed {
             self.recalculate();
         }
         self.clear_all_caches();
@@ -420,32 +430,19 @@ impl KlineIndicatorImpl for CvdIndicator {
     }
 
     fn fetch_range(&mut self, ctx: &FetchCtx) -> Option<FetchRange> {
-        let needs_spot = matches!(
-            self.market_scope,
-            CvdMarketScope::Spot | CvdMarketScope::Combined | CvdMarketScope::Dual
-        );
-
-        if !needs_spot || ctx.kline_latest == 0 || ctx.prefetch_earliest >= ctx.kline_latest {
+        if !self.needs_spot() {
             return None;
         }
-
-        let tf_ms = ctx.timeframe.to_milliseconds().max(60_000);
-        let lookback_ms = 500 * tf_ms;
-        let start = ctx
-            .visible_earliest
-            .max(ctx.kline_latest.saturating_sub(lookback_ms));
-
-        if self.spot_pairs.is_empty() && !self.spot_data_requested {
-            self.spot_data_requested = true;
-            return Some(FetchRange::SpotKline(start, ctx.kline_latest));
-        }
-
-        None
+        let have = self
+            .spot_pairs
+            .first_key_value()
+            .zip(self.spot_pairs.last_key_value())
+            .map(|((&first, _), (&last, _))| (first, last));
+        self.rotation.pick(refill::missing_spot_ranges(have, ctx))
     }
 
     fn on_spot_klines(&mut self, klines: &[SpotKline]) {
         if klines.is_empty() {
-            self.spot_data_requested = false;
             return;
         }
         let mut prev_close: Option<f32> = None;
@@ -510,6 +507,8 @@ impl KlineIndicatorImpl for CvdIndicator {
     }
 
     fn on_basis_change(&mut self, source: &PlotData<KlineDataPoint>) {
+        // Spot candles of the previous timeframe
+        self.spot_pairs.clear();
         self.rebuild_from_source(source);
     }
 }

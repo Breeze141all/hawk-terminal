@@ -1153,41 +1153,6 @@ impl std::fmt::Display for CvdMarketScope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-pub enum CvdExchangeSource {
-    #[default]
-    Chart,
-    Binance,
-    Bybit,
-    Okex,
-    Coinbase,
-    Aggregated,
-}
-
-impl CvdExchangeSource {
-    pub const ALL: [Self; 6] = [
-        Self::Chart,
-        Self::Binance,
-        Self::Bybit,
-        Self::Okex,
-        Self::Coinbase,
-        Self::Aggregated,
-    ];
-}
-
-impl std::fmt::Display for CvdExchangeSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Chart => write!(f, "Chart Exchange"),
-            Self::Binance => write!(f, "Binance"),
-            Self::Bybit => write!(f, "Bybit"),
-            Self::Okex => write!(f, "OKX"),
-            Self::Coinbase => write!(f, "Coinbase"),
-            Self::Aggregated => write!(f, "Aggregated (All Venues)"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub enum CvdResetPeriod {
     #[default]
     None,
@@ -1482,8 +1447,6 @@ pub struct Config {
     #[serde(default)]
     pub cvd_market_scope: CvdMarketScope,
     #[serde(default)]
-    pub cvd_exchange_source: CvdExchangeSource,
-    #[serde(default)]
     pub cvd_reset_period: CvdResetPeriod,
     #[serde(default)]
     pub cvd_style: CvdStyle,
@@ -1606,7 +1569,6 @@ impl Config {
             cvd_show_panel: true,
             cvd_show_tooltip: true,
             cvd_market_scope: CvdMarketScope::Chart,
-            cvd_exchange_source: CvdExchangeSource::Chart,
             cvd_reset_period: CvdResetPeriod::None,
             cvd_style: CvdStyle::Line,
             cvd_reset_daily: false,
