@@ -44,7 +44,22 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant, vec};
 pub enum Message {
     Pane(window::Id, pane::Message),
     ChangePaneStatus(uuid::Uuid, pane::Status),
-    TradeFetchBatchDone(uuid::Uuid, TickerInfo, u64, u64),
+    /// A trade download finished: everything in `from_time..covered_until` was read.
+    TradeFetchBatchDone {
+        pane_id: uuid::Uuid,
+        req_id: uuid::Uuid,
+        ticker_info: TickerInfo,
+        from_time: u64,
+        covered_until: u64,
+    },
+    /// A download of the pane's chart failed.
+    FetchFailed {
+        pane_id: uuid::Uuid,
+        req_id: Option<uuid::Uuid>,
+        ticker_info: TickerInfo,
+        is_trades: bool,
+        error: DashboardError,
+    },
     SavePopoutSpecs(HashMap<window::Id, WindowSpec>),
     ErrorOccurred(Option<uuid::Uuid>, DashboardError),
     Notification(Toast),
@@ -325,15 +340,7 @@ impl Dashboard {
             Message::ErrorOccurred(pane_id, err) => match pane_id {
                 Some(id) => {
                     if let Some(state) = self.get_mut_pane_state_by_uuid(main_window.id, id) {
-                        state.status = pane::Status::Ready;
-                        let err_str = err.to_string();
-                        let is_footprint_archive_err = err_str.contains("Hyperliquid")
-                            || err_str.contains("historical archive");
-                        if is_footprint_archive_err {
-                            state.sync_footprint_exchange_notice();
-                        } else if !state.notifications.iter().any(|t| t.body == err_str) {
-                            state.notifications.push(Toast::error(err_str));
-                        }
+                        state.show_fetch_error(&err);
                         if let pane::Content::Kline {
                             chart: Some(chart), ..
                         } = &mut state.content
@@ -349,6 +356,35 @@ impl Dashboard {
                     );
                 }
             },
+            Message::FetchFailed {
+                pane_id,
+                req_id,
+                ticker_info,
+                is_trades,
+                error,
+            } => {
+                if let Some(state) = self.get_mut_pane_state_by_uuid(main_window.id, pane_id) {
+                    state.show_fetch_error(&error);
+                    match &mut state.content {
+                        pane::Content::Kline {
+                            chart: Some(chart), ..
+                        } if chart.ticker_info.ticker == ticker_info.ticker => {
+                            if let Some(req_id) = req_id {
+                                chart.fail_request(req_id, &error.to_string());
+                            }
+                            if is_trades {
+                                chart.reset_fetching_trades();
+                            }
+                        }
+                        pane::Content::Comparison(Some(chart)) => {
+                            if let Some(req_id) = req_id {
+                                chart.fail_request(req_id, &ticker_info, &error.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Message::Pane(window, message) => match message {
                 pane::Message::PaneClicked(pane) => {
                     self.set_focus(main_window.id, window, pane);
@@ -679,7 +715,13 @@ impl Dashboard {
                     }
                 }
             }
-            Message::TradeFetchBatchDone(pane_id, batch_ti, from_time, actual_last_trade_t) => {
+            Message::TradeFetchBatchDone {
+                pane_id,
+                req_id,
+                ticker_info: batch_ti,
+                from_time,
+                covered_until,
+            } => {
                 if let Some(pane_state) = self.get_mut_pane_state_by_uuid(main_window.id, pane_id) {
                     if let pane::Content::Kline {
                         chart: Some(chart), ..
@@ -696,8 +738,9 @@ impl Dashboard {
                             }
                             return (Default::default(), None);
                         }
-                        chart.commit_fetched_trades(from_time, actual_last_trade_t);
-                        chart.mark_trades_fetched(from_time, actual_last_trade_t);
+                        chart.commit_fetched_trades(from_time, covered_until);
+                        chart.mark_trades_fetched(from_time, covered_until);
+                        chart.complete_request(req_id);
                         chart.finish_one_trade_fetch();
                         chart.flush_footprint_cache();
                         let _ = exchange::trades::cache::flush_all_intraday_trades_cache();
@@ -2069,16 +2112,20 @@ fn request_fetch(
                         }
                     },
                     move |result| match result {
-                        Ok(actual_last_trade_t) => Message::TradeFetchBatchDone(
+                        Ok(covered_until) => Message::TradeFetchBatchDone {
                             pane_id,
+                            req_id,
                             ticker_info,
                             from_time,
-                            actual_last_trade_t,
-                        ),
-                        Err(err) => Message::ErrorOccurred(
-                            Some(pane_id),
-                            DashboardError::Fetch(err.to_string()),
-                        ),
+                            covered_until,
+                        },
+                        Err(err) => Message::FetchFailed {
+                            pane_id,
+                            req_id: Some(req_id),
+                            ticker_info,
+                            is_trades: true,
+                            error: DashboardError::Fetch(err.to_string()),
+                        },
                     },
                 )
                 .abortable();
@@ -2214,7 +2261,13 @@ fn oi_fetch_task(
                         stream,
                     }
                 }
-                Err(err) => Message::ErrorOccurred(Some(pane_id), DashboardError::Fetch(err)),
+                Err(err) => Message::FetchFailed {
+                    pane_id,
+                    req_id,
+                    ticker_info,
+                    is_trades: false,
+                    error: DashboardError::Fetch(err),
+                },
             },
         ),
         _ => Task::none(),
@@ -2254,7 +2307,13 @@ fn funding_fetch_task(
                             stream,
                         }
                     }
-                    Err(err) => Message::ErrorOccurred(Some(pane_id), DashboardError::Fetch(err)),
+                    Err(err) => Message::FetchFailed {
+                        pane_id,
+                        req_id,
+                        ticker_info,
+                        is_trades: false,
+                        error: DashboardError::Fetch(err),
+                    },
                 },
             )
         }
@@ -2302,9 +2361,13 @@ fn spot_kline_fetch_task(
                                 stream,
                             }
                         }
-                        Err(err) => {
-                            Message::ErrorOccurred(Some(pane_id), DashboardError::Fetch(err))
-                        }
+                        Err(err) => Message::FetchFailed {
+                            pane_id,
+                            req_id,
+                            ticker_info,
+                            is_trades: false,
+                            error: DashboardError::Fetch(err),
+                        },
                     },
                 )
             } else {
@@ -2329,6 +2392,7 @@ fn net_oi_fetch_task(
         pane_id,
         pane::Status::Loading(exchange::fetcher::InfoKind::FetchingNetOi),
     ));
+    let ticker_info = stream.ticker_info();
 
     let fetch_task = Task::perform(
         async move {
@@ -2346,7 +2410,13 @@ fn net_oi_fetch_task(
                     stream,
                 }
             }
-            Err(err) => Message::ErrorOccurred(Some(pane_id), DashboardError::Fetch(err)),
+            Err(err) => Message::FetchFailed {
+                pane_id,
+                req_id,
+                ticker_info,
+                is_trades: false,
+                error: DashboardError::Fetch(err),
+            },
         },
     );
 
@@ -2385,9 +2455,13 @@ fn kline_fetch_task(
                         stream,
                     }
                 }
-                Err(err) => {
-                    Message::ErrorOccurred(Some(pane_id), DashboardError::Fetch(err.to_string()))
-                }
+                Err(err) => Message::FetchFailed {
+                    pane_id,
+                    req_id,
+                    ticker_info,
+                    is_trades: false,
+                    error: DashboardError::Fetch(err.to_string()),
+                },
             },
         ),
         _ => Task::none(),

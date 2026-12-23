@@ -1096,6 +1096,17 @@ impl State {
         }
     }
 
+    /// Shows a failed download once; a repeated error does not pile up toasts.
+    pub fn show_fetch_error(&mut self, error: &crate::screen::DashboardError) {
+        self.status = Status::Ready;
+        let text = error.to_string();
+        if text.contains("Hyperliquid") || text.contains("historical archive") {
+            self.sync_footprint_exchange_notice();
+        } else if !self.notifications.iter().any(|t| t.body == text) {
+            self.notifications.push(Toast::error(text));
+        }
+    }
+
     pub fn park_for_inactive_layout(&mut self) {
         #[cfg(feature = "shader-heatmap")]
         if let Content::ShaderHeatmap { chart, .. } = &mut self.content {

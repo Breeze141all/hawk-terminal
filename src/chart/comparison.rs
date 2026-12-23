@@ -135,6 +135,13 @@ impl ComparisonChart {
             .into()
     }
 
+    /// A download failed; let its handler schedule the retry.
+    pub fn fail_request(&mut self, req_id: uuid::Uuid, ticker_info: &TickerInfo, reason: &str) {
+        if let Some(handler) = self.request_handler.get_mut(ticker_info) {
+            handler.mark_failed(req_id, reason.to_string());
+        }
+    }
+
     pub fn insert_history(
         &mut self,
         req_id: uuid::Uuid,

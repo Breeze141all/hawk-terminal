@@ -4454,3 +4454,18 @@ fn test_all_kline_indicators_configurable_and_apply_settings() {
     let deserialized: Config = serde_json::from_str(&serialized).expect("deserialization failed");
     assert_eq!(config, deserialized);
 }
+
+#[test]
+fn test_empty_chart_asks_for_candles_once_and_backs_off_after_a_failure() {
+    let mut chart = make_test_chart();
+    let requested = |chart: &mut KlineChart| match chart.invalidate(Some(Instant::now())) {
+        Some(Action::RequestFetch(reqs)) => Some(reqs[0].req_id),
+        _ => None,
+    };
+
+    let req_id = requested(&mut chart).expect("an empty chart needs candles");
+    assert_eq!(requested(&mut chart), None);
+
+    chart.fail_request(req_id, "offline");
+    assert_eq!(requested(&mut chart), None);
+}

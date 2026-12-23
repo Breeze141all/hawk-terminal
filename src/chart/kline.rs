@@ -642,8 +642,9 @@ impl KlineChart {
     }
 
     fn missing_data_task(&mut self) -> Option<Action> {
-        let (timeframe_ms, is_empty, kline_range) = match &self.data_source {
+        let (interval, timeframe_ms, is_empty, kline_range) = match &self.data_source {
             PlotData::TimeBased(ts) => (
+                ts.interval,
                 ts.interval.to_milliseconds(),
                 ts.datapoints.is_empty(),
                 ts.timerange(),
@@ -652,7 +653,9 @@ impl KlineChart {
         };
 
         if is_empty || self.chart.latest_x == 0 {
-            let latest = chrono::Utc::now().timestamp_millis() as u64;
+            // Whole candles, so that the range (and the request) stays the same between ticks.
+            let now = chrono::Utc::now().timestamp_millis() as u64;
+            let latest = interval.next_bucket_start(interval.bucket_start(now));
             let earliest = latest.saturating_sub(450 * timeframe_ms);
 
             let range = FetchRange::Kline(earliest, latest);
@@ -680,7 +683,9 @@ impl KlineChart {
                 .next()
                 .map(|(&k, _)| k);
 
-            let now_ms = exchange::clock::server_time_ms(Some(self.ticker_info.exchange()));
+            let now_ms = interval.bucket_start(exchange::clock::server_time_ms(Some(
+                self.ticker_info.exchange(),
+            )));
             if first_in_view.is_none() && visible_earliest > 0 {
                 let fetch_start = visible_earliest.saturating_sub(50 * timeframe_ms);
                 let fetch_end = fetch_start
@@ -966,6 +971,16 @@ impl KlineChart {
     pub fn reset_fetching_trades(&mut self) {
         self.fetching_trades = (false, Vec::new());
         self.active_trade_fetches = 0;
+        self.request_handler.forget_pending_trades();
+    }
+
+    /// A download failed; let the handler schedule the retry.
+    pub fn fail_request(&mut self, req_id: uuid::Uuid, reason: &str) {
+        self.request_handler.mark_failed(req_id, reason.to_string());
+    }
+
+    pub fn complete_request(&mut self, req_id: uuid::Uuid) {
+        self.request_handler.mark_completed(req_id);
     }
 
     pub fn raw_trades(&self) -> Vec<Trade> {

@@ -56,19 +56,43 @@ pub enum FetchedData {
 
 #[derive(thiserror::Error, Debug, Clone)]
 pub enum ReqError {
-    #[error("Request is already completed")]
-    Completed,
-    #[error("Request is already failed: {0}")]
-    Failed(String),
     #[error("Request overlaps with an existing request")]
     Overlaps,
 }
 
-#[derive(PartialEq, Debug)]
+/// How long a completed request is not repeated.
+const COMPLETED_COOLDOWN_MS: u64 = 30_000;
+/// A request without an answer for this long is considered lost (its pane or layout was
+/// switched away, the download was aborted) and may be sent again.
+const PENDING_TIMEOUT_MS: u64 = 120_000;
+/// Failed requests are remembered this long, so repeated failures keep backing off.
+const FAILED_MEMORY_MS: u64 = 600_000;
+
+/// Pause before a request that failed `attempts` times in a row is sent again.
+fn retry_delay_ms(attempts: u32) -> u64 {
+    const BASE_MS: u64 = 5_000;
+    const MAX_MS: u64 = 60_000;
+    BASE_MS
+        .saturating_mul(1 << attempts.saturating_sub(1).min(8))
+        .min(MAX_MS)
+}
+
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+#[derive(PartialEq, Debug, Clone, Copy)]
 enum RequestStatus {
-    Pending,
+    /// Sent at `since`; the same request had failed `attempts` times before.
+    Pending {
+        since: u64,
+        attempts: u32,
+    },
     Completed(u64),
-    Failed(String),
+    Failed {
+        at: u64,
+        attempts: u32,
+    },
 }
 
 pub struct RequestHandler {
@@ -82,63 +106,101 @@ impl RequestHandler {
         }
     }
 
-    /// Prune completed requests older than max_age_ms (default: 60s) and failed requests
-    pub fn prune_old_requests(&mut self, max_age_ms: u64) {
-        let now = chrono::Utc::now().timestamp_millis() as u64;
+    /// Forget completed requests older than `max_age_ms` and failures nobody retried.
+    fn prune_old_requests(&mut self, max_age_ms: u64, now: u64) {
         self.requests.retain(|_, req| match req.status {
-            RequestStatus::Pending => true,
+            RequestStatus::Pending { .. } => true,
             RequestStatus::Completed(ts) => now.saturating_sub(ts) <= max_age_ms,
-            RequestStatus::Failed(_) => false,
+            RequestStatus::Failed { at, .. } => now.saturating_sub(at) <= FAILED_MEMORY_MS,
         });
     }
 
+    /// Registers a request and returns its id if it should be sent now.
+    ///
+    /// `Ok(None)` means the same request was answered or failed recently: completed requests
+    /// are repeated after a cooldown (the source may have newer data), failed ones after a
+    /// pause that grows with every failure.
     pub fn add_request(&mut self, fetch: FetchRange) -> Result<Option<Uuid>, ReqError> {
-        self.prune_old_requests(60_000);
-        let request = FetchRequest::new(fetch);
-        let id = Uuid::new_v4();
+        self.add_request_at(fetch, now_ms())
+    }
 
-        if let Some((existing_id, existing_req)) = self.requests.iter().find_map(|(k, v)| {
-            if v.same_with(&request) {
-                Some((*k, v))
-            } else {
-                None
-            }
-        }) {
-            return match &existing_req.status {
-                RequestStatus::Failed(error_msg) => Err(ReqError::Failed(error_msg.clone())),
-                RequestStatus::Completed(ts) => {
-                    // retry completed requests after a cooldown
-                    // to handle data source failures or outdated results gracefully
-                    let now = chrono::Utc::now().timestamp_millis() as u64;
-                    if now.saturating_sub(*ts) > 30_000 {
-                        Ok(Some(existing_id))
-                    } else {
-                        Ok(None)
-                    }
+    fn add_request_at(&mut self, fetch: FetchRange, now: u64) -> Result<Option<Uuid>, ReqError> {
+        self.prune_old_requests(60_000, now);
+        let request = FetchRequest::new(fetch, now);
+
+        let Some((&id, existing)) = self
+            .requests
+            .iter_mut()
+            .find(|(_, req)| req.same_with(&request))
+        else {
+            let id = Uuid::new_v4();
+            self.requests.insert(id, request);
+            return Ok(Some(id));
+        };
+
+        let attempts = match existing.status {
+            RequestStatus::Pending { since, attempts } => {
+                if now.saturating_sub(since) <= PENDING_TIMEOUT_MS {
+                    return Err(ReqError::Overlaps);
                 }
-                RequestStatus::Pending => Err(ReqError::Overlaps),
-            };
-        }
+                attempts
+            }
+            RequestStatus::Completed(ts) => {
+                if now.saturating_sub(ts) <= COMPLETED_COOLDOWN_MS {
+                    return Ok(None);
+                }
+                0
+            }
+            RequestStatus::Failed { at, attempts } => {
+                if now.saturating_sub(at) < retry_delay_ms(attempts) {
+                    return Ok(None);
+                }
+                attempts
+            }
+        };
 
-        self.requests.insert(id, request);
+        existing.status = RequestStatus::Pending {
+            since: now,
+            attempts,
+        };
         Ok(Some(id))
     }
 
     pub fn mark_completed(&mut self, id: Uuid) {
         if let Some(request) = self.requests.get_mut(&id) {
-            let timestamp = chrono::Utc::now().timestamp_millis() as u64;
-            request.status = RequestStatus::Completed(timestamp);
+            request.status = RequestStatus::Completed(now_ms());
         } else {
             log::warn!("Request not found: {:?}", id);
         }
     }
 
     pub fn mark_failed(&mut self, id: Uuid, error: String) {
+        self.mark_failed_at(id, &error, now_ms());
+    }
+
+    fn mark_failed_at(&mut self, id: Uuid, error: &str, now: u64) {
         if let Some(request) = self.requests.get_mut(&id) {
-            request.status = RequestStatus::Failed(error);
+            let attempts = match request.status {
+                RequestStatus::Pending { attempts, .. }
+                | RequestStatus::Failed { attempts, .. } => attempts.saturating_add(1),
+                RequestStatus::Completed(_) => 1,
+            };
+            log::debug!(
+                "Request {:?} failed ({attempts} in a row): {error}",
+                request.fetch_type
+            );
+            request.status = RequestStatus::Failed { at: now, attempts };
         } else {
             log::warn!("Request not found: {:?}", id);
         }
+    }
+
+    /// Forget trade downloads that were aborted before they could answer.
+    pub fn forget_pending_trades(&mut self) {
+        self.requests.retain(|_, req| {
+            !(matches!(req.fetch_type, FetchRange::Trades(..))
+                && matches!(req.status, RequestStatus::Pending { .. }))
+        });
     }
 }
 
@@ -205,35 +267,18 @@ struct FetchRequest {
 }
 
 impl FetchRequest {
-    fn new(fetch_type: FetchRange) -> Self {
+    fn new(fetch_type: FetchRange, now: u64) -> Self {
         FetchRequest {
             fetch_type,
-            status: RequestStatus::Pending,
+            status: RequestStatus::Pending {
+                since: now,
+                attempts: 0,
+            },
         }
     }
 
     fn same_with(&self, other: &FetchRequest) -> bool {
-        match (&self.fetch_type, &other.fetch_type) {
-            (FetchRange::Kline(s1, e1), FetchRange::Kline(s2, e2)) => e1 == e2 && s1 == s2,
-            (FetchRange::OpenInterest(s1, e1), FetchRange::OpenInterest(s2, e2)) => {
-                e1 == e2 && s1 == s2
-            }
-            (FetchRange::FundingRate(s1, e1), FetchRange::FundingRate(s2, e2)) => {
-                e1 == e2 && s1 == s2
-            }
-            (FetchRange::SpotKline(s1, e1), FetchRange::SpotKline(s2, e2)) => e1 == e2 && s1 == s2,
-            (
-                FetchRange::NetOiData {
-                    days: d1,
-                    interval: i1,
-                },
-                FetchRange::NetOiData {
-                    days: d2,
-                    interval: i2,
-                },
-            ) => d1 == d2 && i1 == i2,
-            _ => false,
-        }
+        self.fetch_type == other.fetch_type
     }
 }
 
@@ -306,5 +351,69 @@ mod tests {
             trade_history_lookback_days(),
             DEFAULT_TRADE_HISTORY_LOOKBACK_DAYS
         );
+    }
+
+    const RANGE: FetchRange = FetchRange::Kline(1_000, 2_000);
+
+    #[test]
+    fn test_failed_request_is_retried_with_growing_pauses() {
+        let mut handler = RequestHandler::new();
+        let mut now = 1_000_000;
+        let id = handler.add_request_at(RANGE, now).unwrap().unwrap();
+        assert!(matches!(
+            handler.add_request_at(RANGE, now + 1_000),
+            Err(ReqError::Overlaps)
+        ));
+
+        for pause in [5_000, 10_000, 20_000, 40_000, 60_000, 60_000] {
+            handler.mark_failed_at(id, "offline", now);
+            assert!(matches!(
+                handler.add_request_at(RANGE, now + pause - 1),
+                Ok(None)
+            ));
+            now += pause;
+            assert_eq!(handler.add_request_at(RANGE, now).unwrap(), Some(id));
+        }
+    }
+
+    #[test]
+    fn test_repeated_request_is_sent_once_until_answered() {
+        let mut handler = RequestHandler::new();
+        let id = handler.add_request(RANGE).unwrap().unwrap();
+        handler.mark_completed(id);
+        let later = now_ms() + COMPLETED_COOLDOWN_MS + 1_000;
+
+        assert!(matches!(handler.add_request(RANGE), Ok(None)));
+        assert_eq!(handler.add_request_at(RANGE, later).unwrap(), Some(id));
+        assert!(matches!(
+            handler.add_request_at(RANGE, later + 1_000),
+            Err(ReqError::Overlaps)
+        ));
+    }
+
+    #[test]
+    fn test_lost_request_expires() {
+        let mut handler = RequestHandler::new();
+        let id = handler.add_request_at(RANGE, 0).unwrap().unwrap();
+        assert!(handler.add_request_at(RANGE, PENDING_TIMEOUT_MS).is_err());
+        assert_eq!(
+            handler
+                .add_request_at(RANGE, PENDING_TIMEOUT_MS + 1)
+                .unwrap(),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn test_aborted_trade_download_can_start_again() {
+        let mut handler = RequestHandler::new();
+        let trades = FetchRange::Trades(1_000, 2_000);
+        handler.add_request(trades).unwrap().unwrap();
+        handler.add_request(RANGE).unwrap().unwrap();
+        assert!(handler.add_request(trades).is_err());
+
+        handler.forget_pending_trades();
+        assert!(matches!(handler.add_request(trades), Ok(Some(_))));
+        assert!(handler.add_request(RANGE).is_err());
     }
 }

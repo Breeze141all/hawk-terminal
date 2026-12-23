@@ -2446,4 +2446,48 @@ mod tests {
             elapsed
         );
     }
+
+    #[test]
+    fn test_quiet_candle_is_not_requested_again_once_covered() {
+        let candle = 600_000;
+        let price = Price::from_f32;
+        let kline = Kline {
+            time: candle,
+            open: price(10.0),
+            high: price(11.0),
+            low: price(10.0),
+            close: price(11.0),
+            volume: exchange::VolumeSplit::BuySell {
+                buy: 1.0,
+                sell: 1.0,
+            },
+        };
+        let mut ts =
+            TimeSeries::<KlineDataPoint>::new(Timeframe::M1, PriceStep::from_f32(0.1), &[kline]);
+        // All trades of the minute; the last one is 25 s before the close.
+        let trades = [
+            Trade {
+                time: candle + 1_000,
+                price: price(10.0),
+                qty: 1.0,
+                is_sell: true,
+            },
+            Trade {
+                time: candle + 35_000,
+                price: price(11.0),
+                qty: 1.0,
+                is_sell: false,
+            },
+        ];
+        let (from, to) = ts
+            .suggest_trade_fetch_range(candle, candle + 60_000)
+            .expect("an empty candle is requested");
+
+        let affected = FxHashSet::from_iter([candle]);
+        ts.rebuild_buckets_from_raw_trades(&trades, &affected);
+        ts.mark_trades_fetched(from, to);
+
+        assert_eq!(ts.datapoints[&candle].footprint.trades.len(), 2);
+        assert_eq!(ts.suggest_trade_fetch_range(candle, candle + 60_000), None);
+    }
 }

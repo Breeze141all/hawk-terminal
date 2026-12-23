@@ -517,7 +517,13 @@ fn test_stale_trade_fetch_discarded_on_ticker_mismatch() {
     let main_win = Window::new(win_id);
     let layout_id = dashboard.layout_id;
     let (_task, event) = dashboard.update(
-        Message::TradeFetchBatchDone(p1_uuid, sol_info, 1700000000000, 1700000001000),
+        Message::TradeFetchBatchDone {
+            pane_id: p1_uuid,
+            req_id: uuid::Uuid::new_v4(),
+            ticker_info: sol_info,
+            from_time: 1700000000000,
+            covered_until: 1700000001000,
+        },
         &main_win,
         &layout_id,
     );
