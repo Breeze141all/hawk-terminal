@@ -222,6 +222,10 @@ impl HawkTerminal {
         );
         let load_layout = state.load_layout(active_layout_id.unique, main_window_id);
 
+        for problem in data::take_load_problems() {
+            state.notifications.push(Toast::error(problem));
+        }
+
         (
             state,
             open_main_window
