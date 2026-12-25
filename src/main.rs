@@ -760,6 +760,9 @@ impl HawkTerminal {
                     Some(dashboard::sidebar::Action::ErrorOccurred(err)) => {
                         self.notifications.push(Toast::error(err.to_string()));
                     }
+                    Some(dashboard::sidebar::Action::Notify(why)) => {
+                        self.notifications.push(Toast::warn(why));
+                    }
                     Some(dashboard::sidebar::Action::ToggleJournalWindow) => {
                         self.sidebar.journal.is_shown = false;
                         if let Some(id) = self.journal_window.take() {

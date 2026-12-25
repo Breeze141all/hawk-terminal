@@ -1,6 +1,7 @@
 pub mod journal;
 pub mod pane;
 pub mod panel;
+pub mod quant_monitor;
 pub mod sidebar;
 pub mod tickers_table;
 

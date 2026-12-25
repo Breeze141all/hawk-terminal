@@ -7,6 +7,7 @@ pub mod layout;
 pub mod log;
 pub mod metadata;
 pub mod panel;
+pub mod quant_monitor;
 pub mod tickers_table;
 pub mod util;
 
