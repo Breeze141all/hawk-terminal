@@ -851,3 +851,46 @@ fn test_dat17_dashboard_layout_id_propagation_and_clone_isolation() {
         }
     }
 }
+
+#[test]
+fn test_a_ticker_opened_in_an_empty_pane_is_shown_as_candles() {
+    // the quant monitor and the journal open a ticker in the focused pane, whatever it holds
+    let win_id = window::Id::unique();
+    let mut dashboard = Dashboard::default();
+    let pane = *dashboard.panes.iter().next().unwrap().0;
+    dashboard.focus = Some((win_id, pane));
+    assert_eq!(
+        dashboard.panes.get(pane).unwrap().content.kind(),
+        ContentKind::Starter
+    );
+
+    let ticker = exchange::Ticker::new("DOTUSDT", exchange::adapter::Exchange::BinanceLinear);
+    let info = exchange::TickerInfo::new(ticker, 0.001, 0.1, None);
+    let _ = dashboard.switch_tickers_in_group(win_id, info);
+
+    let state = dashboard.panes.get(pane).unwrap();
+    assert_eq!(state.content.kind(), ContentKind::CandlestickChart);
+    assert_eq!(state.stream_pair(), Some(info));
+}
+
+#[test]
+fn test_studies_reach_a_pane_whose_chart_is_not_made_yet() {
+    let mut heatmap = pane::Content::Heatmap {
+        chart: None,
+        indicators: vec![],
+        layout: Default::default(),
+        studies: vec![],
+    };
+    heatmap.update_studies(data::chart::Study::Heatmap(vec![
+        data::chart::heatmap::HeatmapStudy::ALL[0],
+    ]));
+    assert!(matches!(&heatmap, pane::Content::Heatmap { studies, .. } if studies.len() == 1));
+
+    let mut footprint = pane::Content::Kline {
+        chart: None,
+        indicators: Default::default(),
+        layout: Default::default(),
+        kind: data::chart::KlineChartKind::Candles,
+    };
+    footprint.update_studies(data::chart::Study::Footprint(vec![]));
+}

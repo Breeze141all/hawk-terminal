@@ -95,6 +95,9 @@ pub enum Status {
     Stale(String),
 }
 
+/// How often a pane asks again for streams that could not be resolved.
+const RESOLVE_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub enum Action {
     Chart(chart::Action),
     Panel(panel::Action),
@@ -219,6 +222,9 @@ pub struct State {
     pub indicator_search_query: String,
     pub layout_id: Option<uuid::Uuid>,
     pub pending_tick: bool,
+    /// When this pane last asked for the streams it waits for, and why it did not get them.
+    last_resolve: Option<Instant>,
+    unresolved: Option<String>,
 }
 
 impl State {
@@ -532,6 +538,11 @@ impl State {
         kind: ContentKind,
     ) -> Vec<StreamKind> {
         self.pending_tick = true;
+        // An empty pane has no kind of its own: a ticker opened in it is shown as candles.
+        let kind = match kind {
+            ContentKind::Starter => ContentKind::CandlestickChart,
+            other => other,
+        };
         if !(self.content.kind() == kind) {
             self.settings.selected_basis = None;
             self.settings.tick_multiply = None;
@@ -1153,7 +1164,16 @@ impl State {
         if let Some(streams) = self.streams.waiting_to_resolve()
             && !streams.is_empty()
         {
-            return Some(Action::ResolveStreams(streams.to_vec()));
+            // a ticker that is gone from the exchange never resolves: ask at a calm pace
+            if self
+                .last_resolve
+                .is_some_and(|last| now.duration_since(last) < RESOLVE_RETRY)
+            {
+                return None;
+            }
+            let streams = streams.to_vec();
+            self.last_resolve = Some(now);
+            return Some(Action::ResolveStreams(streams));
         }
 
         if !self.content.initialized() {
@@ -1182,6 +1202,15 @@ impl State {
 
     pub fn unique_id(&self) -> uuid::Uuid {
         self.id
+    }
+
+    /// Notes why the streams this pane waits for are not there; true if it is news.
+    pub fn note_unresolved(&mut self, reason: &str) -> bool {
+        if self.unresolved.as_deref() == Some(reason) {
+            return false;
+        }
+        self.unresolved = Some(reason.to_string());
+        true
     }
 
     pub fn apply_synced_settings(
@@ -1224,6 +1253,8 @@ impl Default for State {
             indicator_search_query: String::new(),
             layout_id: None,
             pending_tick: true,
+            last_resolve: None,
+            unresolved: None,
         }
     }
 }

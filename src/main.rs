@@ -473,7 +473,7 @@ impl HawkTerminal {
                                     }
                                 }
                                 Err(err) => {
-                                    log::warn!("{err}",);
+                                    dashboard.report_unresolved(main_window.id, pane_id, &err);
                                     Task::none()
                                 }
                             }

@@ -2935,6 +2935,21 @@ fn test_evaluate_position_outcome_and_dragging() {
         }
     }
 
+    // A saved position whose end lies before its entry must not bring the chart down
+    for cutoff in [None, Some(150_000)] {
+        let outcome = evaluate_position_outcome(
+            &chart.data_source,
+            120_000,
+            100.0,
+            105.0,
+            95.0,
+            true,
+            60_000,
+            cutoff,
+        );
+        assert!(!outcome.is_entered && !outcome.is_closed);
+    }
+
     // Test 1: Long Position hits TP at candle 2 (t=120_000)
     let outcome_tp = evaluate_position_outcome(
         &chart.data_source,

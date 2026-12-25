@@ -425,6 +425,17 @@ pub(crate) fn evaluate_position_outcome(
                 .map(|(&t, _)| t)
                 .unwrap_or(entry_time);
 
+            // a position that ends before it begins: `range` panics on it
+            if eval_end < start_candle_t {
+                return PositionOutcome {
+                    is_entered: false,
+                    exit_time: entry_time,
+                    exit_price: entry_price,
+                    is_closed: false,
+                    is_profit: true,
+                };
+            }
+
             for (&time, dp) in ts.datapoints.range(start_candle_t..=eval_end) {
                 has_candles = true;
                 let high = dp.kline.high.to_f32();

@@ -1180,6 +1180,17 @@ impl Dashboard {
         }
     }
 
+    /// Logs why a pane's saved streams cannot be opened, once per reason: the pane goes on
+    /// asking for as long as it is open.
+    pub fn report_unresolved(&mut self, main_window: window::Id, pane_id: uuid::Uuid, why: &str) {
+        if self
+            .get_mut_pane_state_by_uuid(main_window, pane_id)
+            .is_none_or(|state| state.note_unresolved(why))
+        {
+            log::warn!("{why}");
+        }
+    }
+
     /// Borrow visual config, studies, and clusters from an existing pane of the same
     /// content kind, so newly created panes inherit the full set of settings
     /// that the manual "Sync all" button would apply.

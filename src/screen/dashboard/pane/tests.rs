@@ -507,3 +507,76 @@ fn test_pane_needs_tick_conditional_idle() {
     )]);
     assert!(state.needs_tick());
 }
+
+#[test]
+fn test_a_pane_that_cannot_resolve_its_streams_asks_calmly_and_complains_once() {
+    let ti = mock_ticker_info("GONEUSDT", Exchange::BinanceLinear);
+    let mut state = State {
+        streams: ResolvedStream::Waiting(vec![PersistStreamKind::Kline(
+            exchange::adapter::PersistKline {
+                ticker: ti.ticker,
+                timeframe: Timeframe::M5,
+            },
+        )]),
+        ..Default::default()
+    };
+    // ten seconds of the 50 ms tick
+    let start = Instant::now();
+    let asked = (0..200)
+        .filter(|i| {
+            let now = start + std::time::Duration::from_millis(50 * i);
+            matches!(state.tick(now), Some(Action::ResolveStreams(_)))
+        })
+        .count();
+    assert_eq!(asked, 40, "every 250 ms, the first at once");
+
+    assert!(state.note_unresolved("no GONEUSDT"));
+    assert!(!state.note_unresolved("no GONEUSDT"));
+    assert!(state.note_unresolved("no OTHERUSDT"));
+}
+
+#[test]
+fn test_half_typed_times_never_end_a_position_before_its_entry() {
+    use crate::modal::pane::drawing_settings::{DrawingSettingsAction, DrawingSettingsState};
+    let drawing = data::chart::drawing::Drawing::position(
+        (1_766_680_000_000, 100.0),
+        95.0,
+        110.0,
+        true,
+        Some(1_766_690_000_000),
+        [0.2, 0.8, 0.4, 1.0],
+        1.0,
+    );
+    let mut state = State {
+        modal: Some(Modal::DrawingSettings(Box::new(DrawingSettingsState::new(
+            &drawing,
+        )))),
+        ..Default::default()
+    };
+    let mut times = |action| {
+        let _ = state.update(Event::DrawingSettingsAction(action));
+        let Some(Modal::DrawingSettings(st)) = &state.modal else {
+            panic!("the window stays open");
+        };
+        match &st.drawing.kind {
+            data::chart::drawing::DrawingKind::Position {
+                entry, end_time, ..
+            } => (entry.0, end_time.unwrap()),
+            _ => unreachable!(),
+        }
+    };
+    let (entry, end) = (1_766_680_000_000, 1_766_690_000_000);
+    // one Backspace, one digit too many, and then times that make sense
+    let typed = |t: &str| t.to_string();
+    use DrawingSettingsAction::{CoordT1Changed, CoordT2Changed};
+    assert_eq!(times(CoordT2Changed(typed("176669000000"))), (entry, end));
+    assert_eq!(times(CoordT1Changed(typed("17666800000001"))), (entry, end));
+    assert_eq!(
+        times(CoordT2Changed(typed("1766700000000"))),
+        (entry, 1_766_700_000_000)
+    );
+    assert_eq!(
+        times(CoordT1Changed(typed("1766695000000"))),
+        (1_766_695_000_000, 1_766_700_000_000)
+    );
+}

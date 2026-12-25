@@ -173,6 +173,10 @@ impl ThemeColor {
 }
 
 pub fn hex_to_color(hex: &str) -> Option<Color> {
+    // the digits are cut out by byte, which would split a letter such as a Cyrillic one
+    if !hex.is_ascii() {
+        return None;
+    }
     if hex.len() == 7 || hex.len() == 9 {
         let hash = &hex[0..1];
         let r = u8::from_str_radix(&hex[1..3], 16);

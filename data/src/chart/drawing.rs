@@ -919,6 +919,10 @@ pub fn color_to_hex(color: [f32; 4]) -> String {
 
 pub fn hex_to_color(hex: &str) -> Option<[f32; 4]> {
     let s = hex.trim().trim_start_matches('#');
+    // the digits are cut out by byte, which would split a letter such as a Cyrillic one
+    if !s.is_ascii() {
+        return None;
+    }
     if s.len() == 6 {
         let r = u8::from_str_radix(&s[0..2], 16).ok()? as f32 / 255.0;
         let g = u8::from_str_radix(&s[2..4], 16).ok()? as f32 / 255.0;
@@ -938,6 +942,16 @@ pub fn hex_to_color(hex: &str) -> Option<[f32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_colors_with_letters_of_another_alphabet_are_refused() {
+        // byte lengths of 6 to 9, where cutting by byte would split a letter
+        for text in ["#0A0С1", "ффф1", "#1ф2ф", "0С0С", "фффф", "#ффф", "ффф#ф"]
+        {
+            assert!(super::hex_to_color(text).is_none(), "{text}");
+        }
+        assert!(super::hex_to_color("#0A0B1C").is_some());
+    }
 
     #[test]
     fn test_drawing_serialization() {

@@ -1398,9 +1398,10 @@ impl State {
                             data::chart::drawing::DrawingKind::Rectangle { p1, .. } => {
                                 p1.0 = time_ms
                             }
-                            data::chart::drawing::DrawingKind::Position { entry, .. } => {
-                                entry.0 = time_ms
-                            }
+                            // half-typed times are not applied: a position ends after its entry
+                            data::chart::drawing::DrawingKind::Position {
+                                entry, end_time, ..
+                            } if end_time.is_none_or(|end| time_ms < end) => entry.0 = time_ms,
                             _ => {}
                         }
                         needs_update = true;
@@ -1416,9 +1417,9 @@ impl State {
                             data::chart::drawing::DrawingKind::Rectangle { p2, .. } => {
                                 p2.0 = time_ms
                             }
-                            data::chart::drawing::DrawingKind::Position { end_time, .. } => {
-                                *end_time = Some(time_ms)
-                            }
+                            data::chart::drawing::DrawingKind::Position {
+                                entry, end_time, ..
+                            } if time_ms > entry.0 => *end_time = Some(time_ms),
                             _ => {}
                         }
                         needs_update = true;
