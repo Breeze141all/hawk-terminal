@@ -63,8 +63,7 @@ impl super::Panel for TimeAndSales {
                 self.hist_agg.add(&trade.trade);
             }
 
-            self.recent_trades
-                .extend(self.paused_trades_buffer.drain(..));
+            self.recent_trades.append(&mut self.paused_trades_buffer);
 
             self.prune_by_time(None);
         }
@@ -80,8 +79,7 @@ impl super::Panel for TimeAndSales {
             self.hist_agg.add(&trade.trade);
         }
 
-        self.recent_trades
-            .extend(self.paused_trades_buffer.drain(..));
+        self.recent_trades.append(&mut self.paused_trades_buffer);
 
         self.prune_by_time(None);
 
