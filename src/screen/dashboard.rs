@@ -1685,11 +1685,18 @@ impl Dashboard {
     ) -> Task<Message> {
         let mut found_match = false;
         let mut all_triggered = Vec::new();
+        let ticker = stream.ticker_info().ticker;
+        let is_trade_source = self.streams.is_trade_source(stream);
 
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, pane_state)| {
                 let exact_match = pane_state.matches_stream(stream);
-                let trade_match = pane_state.matches_trades(stream);
+                // the ticker's trades come with each of its depth streams; a pane takes them
+                // from its own one, or else from the one all such panes share
+                let trade_match = !exact_match
+                    && is_trade_source
+                    && !pane_state.streams.has_trades_of(ticker)
+                    && pane_state.matches_trades(stream);
 
                 if exact_match || (trade_match && !trades_buffer.is_empty()) {
                     match &mut pane_state.content {

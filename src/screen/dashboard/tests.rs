@@ -894,3 +894,117 @@ fn test_studies_reach_a_pane_whose_chart_is_not_made_yet() {
     };
     footprint.update_studies(data::chart::Study::Footprint(vec![]));
 }
+
+/// A Bybit footprint pane, its candle at `CANDLE`, with these streams.
+fn footprint_pane(info: TickerInfo, aggregate: bool, streams: Vec<StreamKind>) -> pane::State {
+    let price = exchange::util::Price::from_f32(100.0);
+    let candle = exchange::Kline {
+        time: CANDLE,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: exchange::VolumeSplit::default(),
+    };
+    let kind = data::chart::KlineChartKind::Footprint {
+        clusters: Default::default(),
+        scaling: Default::default(),
+        studies: vec![],
+        show_bottom_volume: false,
+        aggregate,
+        aggregate_exchanges: data::chart::kline::default_aggregate_exchanges(),
+        history_lookback_days: None,
+    };
+    let chart = crate::chart::kline::KlineChart::new(
+        data::chart::ViewConfig::default(),
+        data::chart::Basis::Time(exchange::Timeframe::M5),
+        1.0,
+        &[candle],
+        Vec::new(),
+        &[],
+        info,
+        &kind,
+        None,
+    );
+    let mut state = pane::State::default();
+    state.content = pane::Content::Kline {
+        chart: Some(chart),
+        indicators: Default::default(),
+        layout: Default::default(),
+        kind,
+    };
+    state.streams = exchange::adapter::ResolvedStream::Ready(streams);
+    state
+}
+
+const CANDLE: u64 = 1_700_000_100_000;
+
+fn footprint_volume(state: &pane::State) -> f64 {
+    let pane::Content::Kline { chart: Some(c), .. } = &state.content else {
+        panic!("a footprint pane");
+    };
+    let data::chart::PlotData::TimeBased(ts) = c.data_source() else {
+        panic!("a time chart");
+    };
+    ts.datapoints[&CANDLE].footprint.total_qty()
+}
+
+#[test]
+fn test_a_trade_that_comes_with_two_depth_streams_is_counted_once() {
+    // Bybit opens a socket for the heatmap's push frequency and one for the default, and each
+    // brings every trade of the ticker
+    let ticker = exchange::Ticker::new("BTCUSDT", Exchange::BybitLinear);
+    let info = TickerInfo::new(ticker, 0.1, 0.001, None);
+    let depth = |push_freq| StreamKind::DepthAndTrades {
+        ticker_info: info,
+        depth_aggr: StreamTicksize::Client,
+        push_freq,
+    };
+    let default = depth(PushFrequency::ServerDefault);
+    let heatmap = depth(PushFrequency::Custom(exchange::Timeframe::MS100));
+    let candles = StreamKind::Kline {
+        ticker_info: info,
+        timeframe: exchange::Timeframe::M5,
+    };
+
+    let win_id = window::Id::unique();
+    // one pane with a trade stream of its own, one that lives on whatever there is
+    let (mut panes, own) =
+        pane_grid::State::new(footprint_pane(info, false, vec![candles, default]));
+    let (other, _) = panes
+        .split(
+            pane_grid::Axis::Horizontal,
+            own,
+            footprint_pane(info, false, vec![candles]),
+        )
+        .unwrap();
+    let mut dashboard = Dashboard {
+        panes,
+        focus: None,
+        last_focused_kline: None,
+        streams: UniqueStreams::from([candles, default, heatmap].iter()),
+        popout: HashMap::new(),
+        layout_id: uuid::Uuid::new_v4(),
+    };
+
+    let trade = Trade {
+        time: CANDLE + 1_000,
+        is_sell: false,
+        price: exchange::util::Price::from_f32(100.0),
+        qty: 2.0,
+    };
+    let book = std::sync::Arc::new(exchange::depth::Depth::default());
+    for stream in [heatmap, default] {
+        let _ = dashboard.update_depth_and_trades(&stream, trade.time, &book, &[trade], win_id);
+    }
+    for pane in [own, other] {
+        assert_eq!(footprint_volume(dashboard.panes.get(pane).unwrap()), 2.0);
+    }
+
+    // the heatmap closed: its stream is gone and the trades still come
+    dashboard.streams = UniqueStreams::from([candles, default].iter());
+    let _ = dashboard.update_depth_and_trades(&default, trade.time, &book, &[trade], win_id);
+    for pane in [own, other] {
+        assert_eq!(footprint_volume(dashboard.panes.get(pane).unwrap()), 4.0);
+    }
+}

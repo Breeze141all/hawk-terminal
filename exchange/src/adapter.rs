@@ -50,6 +50,16 @@ impl ResolvedStream {
         }
     }
 
+    /// Whether these streams have a trade stream of their own for `ticker`.
+    pub fn has_trades_of(&self, ticker: Ticker) -> bool {
+        match self {
+            ResolvedStream::Ready(existing) => existing.iter().any(|s| {
+                matches!(s, StreamKind::DepthAndTrades { .. }) && s.ticker_info().ticker == ticker
+            }),
+            _ => false,
+        }
+    }
+
     pub fn ready_iter_mut(&mut self) -> Option<impl Iterator<Item = &mut StreamKind>> {
         match self {
             ResolvedStream::Ready(streams) => Some(streams.iter_mut()),
@@ -356,6 +366,21 @@ impl UniqueStreams {
         exchange_filter: Option<Exchange>,
     ) -> Vec<(TickerInfo, StreamTicksize, PushFrequency)> {
         self.streams(exchange_filter, |_, stream| stream.as_depth_stream())
+    }
+
+    /// Whether `stream` is the one whose trades go to panes without a trade stream of their own.
+    ///
+    /// Bybit and Hyperliquid open a socket per depth setting, and each carries every trade of
+    /// the ticker: such a pane must take them from one, or it counts them twice.
+    pub fn is_trade_source(&self, stream: &StreamKind) -> bool {
+        let Some(spec) = stream.as_depth_stream() else {
+            return false;
+        };
+        let ticker = spec.0.ticker;
+        self.depth_streams(Some(ticker.exchange))
+            .into_iter()
+            .find(|(info, ..)| info.ticker == ticker)
+            .is_none_or(|first| first == spec)
     }
 
     pub fn kline_streams(&self, exchange_filter: Option<Exchange>) -> Vec<(TickerInfo, Timeframe)> {
