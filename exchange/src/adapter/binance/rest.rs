@@ -11,6 +11,7 @@ use crate::trades::cache::{
     USE_BINARY_CACHE, decode_trades_binary, flush_intraday_trades_cache,
     intraday_raw_trade_bin_path, is_whole_day, raw_trade_subpath,
     save_intraday_trades_to_cache_buffered, save_raw_trades_to_cache, slice_cached_trades,
+    trades_as_shown,
 };
 use crate::trades::{TRADES_PAGE_LIMIT, TradeBatch, trim_partial_millisecond};
 use crate::{
@@ -893,19 +894,19 @@ async fn fetch_intraday_trades_raw_inner(
             }
         };
 
-        let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+        let unit = volume_size_unit();
 
         de_trades
             .into_iter()
-            .map(|de_trade| Trade {
-                time: de_trade.time,
-                is_sell: de_trade.is_sell,
-                price: Price::from_f32(de_trade.price).round_to_min_tick(ticker_info.min_ticksize),
-                qty: if size_in_quote_ccy {
-                    (de_trade.qty * de_trade.price).round()
-                } else {
-                    de_trade.qty
-                },
+            .map(|de_trade| {
+                let price =
+                    Price::from_f32(de_trade.price).round_to_min_tick(ticker_info.min_ticksize);
+                Trade {
+                    time: de_trade.time,
+                    is_sell: de_trade.is_sell,
+                    price,
+                    qty: ticker_info.shown_qty(de_trade.qty, price, unit),
+                }
             })
             .collect()
     };
@@ -924,7 +925,7 @@ pub async fn fetch_intraday_trades(
 pub(crate) fn parse_binance_csv_record(
     record: &csv::StringRecord,
     ticker_info: &TickerInfo,
-    size_in_quote_ccy: bool,
+    unit: SizeUnit,
 ) -> Option<Trade> {
     let time = record.get(5)?.parse::<u64>().ok()?;
     // Spot archives have been in microseconds since 2025-01-01.
@@ -939,12 +940,7 @@ pub(crate) fn parse_binance_csv_record(
 
     let price = Price::from_f32(price_f32).round_to_min_tick(ticker_info.min_ticksize);
 
-    let qty_f32 = str_f32_parse(record.get(2)?);
-    let qty = if size_in_quote_ccy {
-        (qty_f32 * price_f32).round()
-    } else {
-        qty_f32
-    };
+    let qty = ticker_info.shown_qty(str_f32_parse(record.get(2)?), price, unit);
 
     Some(Trade {
         time,
@@ -993,6 +989,7 @@ pub async fn get_hist_trades(
             match std::fs::read(&lookup_bin) {
                 Ok(bytes) => match decode_trades_binary(&bytes) {
                     Ok(trades) => {
+                        let trades = trades_as_shown(&ticker_info, trades, volume_size_unit());
                         let is_full = date.and_hms_opt(0, 0, 0).is_some_and(|dt| {
                             let day_start = dt.and_utc().timestamp_millis() as u64;
                             let day_end = day_start + 86_400_000 - 1;
@@ -1077,7 +1074,7 @@ pub async fn get_hist_trades(
         }
     };
 
-    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    let unit = volume_size_unit();
     tokio::task::spawn_blocking(move || -> Result<Vec<Trade>, AdapterError> {
         if let Some(body) = downloaded_zip_body {
             let temp_zip_path =
@@ -1112,9 +1109,9 @@ pub async fn get_hist_trades(
                         .from_reader(BufReader::new(csv_file));
 
                     trades.extend(csv_reader.records().filter_map(|record| {
-                        record.ok().and_then(|rec| {
-                            parse_binance_csv_record(&rec, &ticker_info, size_in_quote_ccy)
-                        })
+                        record
+                            .ok()
+                            .and_then(|rec| parse_binance_csv_record(&rec, &ticker_info, unit))
                     }));
                 }
                 trades

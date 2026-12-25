@@ -537,8 +537,9 @@ invalid,row
         let parsed: Vec<Trade> = reader
             .records()
             .filter_map(|r| {
-                r.ok()
-                    .and_then(|rec| parse_binance_csv_record(&rec, &ticker_info, false))
+                r.ok().and_then(|rec| {
+                    parse_binance_csv_record(&rec, &ticker_info, crate::SizeUnit::Base)
+                })
             })
             .collect();
 
@@ -683,7 +684,7 @@ invalid,row
         let row = |time: &str, is_sell: &str| {
             let record =
                 csv::StringRecord::from(vec!["1", "47000.00", "0.5", "1", "1", time, is_sell]);
-            parse_binance_csv_record(&record, &spot, false)
+            parse_binance_csv_record(&record, &spot, crate::SizeUnit::Base)
         };
 
         let micros = row("1798060080000123", "True").unwrap();

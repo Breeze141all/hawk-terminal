@@ -275,7 +275,6 @@ pub fn connect_market_stream(
         let mut prev_id: u64 = 0;
 
         let contract_size = get_contract_size(&ticker, market);
-        let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
         let domain = ws_domain_from_market_type(market);
 
         let mut flush_interval = tokio::time::interval(tokio::time::Duration::from_millis(30));
@@ -330,13 +329,11 @@ pub fn connect_market_stream(
                                                                                 .min_ticksize,
                                                                         );
                                                                 let qty = contract_size.map_or(
-                                                                    if size_in_quote_ccy {
-                                                                        (de_trade.qty
-                                                                            * de_trade.price)
-                                                                            .round()
-                                                                    } else {
-                                                                        de_trade.qty
-                                                                    },
+                                                                    ticker_info.shown_qty(
+                                                                        de_trade.qty,
+                                                                        price,
+                                                                        volume_size_unit(),
+                                                                    ),
                                                                     |size| de_trade.qty * size,
                                                                 );
 
@@ -502,13 +499,11 @@ pub fn connect_market_stream(
                                                                         ticker_info.min_ticksize,
                                                                     );
                                                                     let qty = contract_size.map_or(
-                                                                        if size_in_quote_ccy {
-                                                                            (de_trade.qty
-                                                                                * de_trade.price)
-                                                                                .round()
-                                                                        } else {
-                                                                            de_trade.qty
-                                                                        },
+                                                                        ticker_info.shown_qty(
+                                                                            de_trade.qty,
+                                                                            price,
+                                                                            volume_size_unit(),
+                                                                        ),
                                                                         |size| de_trade.qty * size,
                                                                     );
 

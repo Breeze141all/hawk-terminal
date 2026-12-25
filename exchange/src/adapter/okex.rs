@@ -257,12 +257,17 @@ pub fn connect_market_stream(
                                                 for de_trade in &de_trade_vec {
                                                     let price = Price::from_f32(de_trade.price)
                                                         .round_to_min_tick(ticker_info.min_ticksize);
-                                                    let qty = calc_qty(
+                                                    let stored = calc_qty(
                                                         de_trade.qty,
                                                         de_trade.price,
-                                                        size_in_quote_ccy,
+                                                        false,
                                                         contract_size,
                                                         market_type,
+                                                    );
+                                                    let qty = ticker_info.shown_qty(
+                                                        stored,
+                                                        price,
+                                                        volume_size_unit(),
                                                     );
 
                                                     let trade = Trade {
@@ -972,7 +977,9 @@ async fn get_archive(
     if USE_BINARY_CACHE && !trades.is_empty() {
         let path = okx_archive_bin_path(base_path, &ticker_info, date);
         let to_save = trades.clone();
-        let saved = tokio::task::spawn_blocking(move || save_trades_to_file(&path, &to_save)).await;
+        let saved =
+            tokio::task::spawn_blocking(move || save_trades_to_file(&path, &ticker_info, &to_save))
+                .await;
         if !matches!(saved, Ok(Ok(()))) {
             log::warn!("Failed to save the OKX archive of {date}: {saved:?}");
         }
@@ -1011,7 +1018,7 @@ async fn download_archive(
     }
 
     let body = resp.bytes().await.map_err(AdapterError::FetchError)?;
-    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    let unit = volume_size_unit();
     let min_ticksize = ticker_info.min_ticksize;
     let contract_size = ticker_info.effective_contract_size();
     let (_, market_type) = ticker_info.ticker.to_full_symbol_and_type();
@@ -1097,15 +1104,9 @@ async fn download_archive(
                     None => continue,
                 };
 
-                let qty = calc_qty(
-                    raw_qty,
-                    price_f32,
-                    size_in_quote_ccy,
-                    contract_size,
-                    market_type,
-                );
-
+                let stored = calc_qty(raw_qty, price_f32, false, contract_size, market_type);
                 let price = Price::from_f32(price_f32).round_to_min_tick(min_ticksize);
+                let qty = ticker_info.shown_qty(stored, price, unit);
 
                 trades.push(Trade {
                     time,

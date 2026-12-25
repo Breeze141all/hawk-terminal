@@ -34,6 +34,9 @@ pub struct FootprintCache {
     file_prefix: String,
     /// Whether footprint and candles count the same trades in the same unit.
     is_comparable: bool,
+    /// Whether the charts hold sizes in the unit of the files, which are always in coins. In
+    /// quote mode they do not: footprints are then made from the trades and not kept.
+    is_file_unit: bool,
 }
 
 impl FootprintCache {
@@ -64,6 +67,7 @@ impl FootprintCache {
             dir: below(root.join(market_dir)),
             shared_dir: below(root),
             is_comparable: !is_aggregate && market != MarketKind::InversePerps,
+            is_file_unit: exchange::volume_size_unit() == exchange::SizeUnit::Base,
             file_prefix: format!("{symbol}-fp-"),
         }
     }
@@ -84,7 +88,9 @@ impl FootprintCache {
     /// Whether a day of the old layout could be taken over with [`Self::load`].
     pub fn has_shared_file(&self, date: chrono::NaiveDate) -> bool {
         let path = self.shared_dir.join(self.file_name(date));
-        self.is_comparable && (path.exists() || path.with_extension("bin").exists())
+        self.is_comparable
+            && self.is_file_unit
+            && (path.exists() || path.with_extension("bin").exists())
     }
 
     /// Loads a day whose footprint agrees with the volumes of the chart's candles.
@@ -97,6 +103,9 @@ impl FootprintCache {
         date: chrono::NaiveDate,
         candle_volume: impl Fn(u64) -> Option<f64>,
     ) -> Option<Vec<(u64, KlineDataPoint)>> {
+        if !self.is_file_unit {
+            return None;
+        }
         if let Some(dps) = load_daily_footprint(&self.path(date)) {
             if self.check(&dps, &candle_volume) != VolumeCheck::Differs {
                 return Some(dps);
@@ -128,6 +137,9 @@ impl FootprintCache {
         dps: &[(u64, KlineDataPoint)],
         candle_volume: impl Fn(u64) -> Option<f64>,
     ) {
+        if !self.is_file_unit {
+            return;
+        }
         if self.check(dps, &candle_volume) == VolumeCheck::Differs {
             log::debug!("Footprint of {date} is not complete, not caching it");
             return;
@@ -330,5 +342,20 @@ mod tests {
         );
         // A tiny candle of a big day does not matter.
         assert_eq!(compare_volumes(&[(0.0, 1.0), (1_000.0, 1_000.0)]), Matches);
+    }
+
+    #[test]
+    fn footprints_shown_in_usd_never_mix_with_the_files_in_coins() {
+        let base = tempfile::tempdir().unwrap();
+        let in_coins = cache(base.path(), "BTCUSDT", Exchange::BinanceLinear);
+        in_coins.save(date(), &day(5.0), |_| None);
+        assert!(in_coins.load(date(), |_| None).is_some());
+
+        let mut in_usd = cache(base.path(), "BTCUSDT", Exchange::BinanceLinear);
+        in_usd.is_file_unit = false;
+        assert!(in_usd.load(date(), |_| None).is_none());
+        in_usd.save(date(), &day(500.0), |_| None);
+        let kept = in_coins.load(date(), |_| None).unwrap();
+        assert_eq!(kept[0].1.footprint.total_qty(), 5.0);
     }
 }

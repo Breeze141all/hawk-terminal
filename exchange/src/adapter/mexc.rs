@@ -919,11 +919,11 @@ pub fn connect_market_stream(
                                                     for deal in &deals {
                                                         let price = Price::from_f32(deal.price)
                                                             .round_to_min_tick(ticker_info.min_ticksize);
-                                                        let qty = if size_in_quote_ccy {
-                                                            deal.qty * contract_size * deal.price
-                                                        } else {
-                                                            deal.qty * contract_size
-                                                        };
+                                                        let qty = ticker_info.shown_qty(
+                                                            deal.qty * contract_size,
+                                                            price,
+                                                            volume_size_unit(),
+                                                        );
 
                                                         trades_buffer.push(Trade {
                                                             time: deal.time,

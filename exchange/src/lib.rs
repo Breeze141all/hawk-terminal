@@ -45,6 +45,10 @@ pub enum SizeUnit {
 static SIZE_CALC_UNIT: AtomicU8 = AtomicU8::new(SizeUnit::Base as u8);
 
 pub fn set_preferred_currency(v: SizeUnit) {
+    if v != volume_size_unit() {
+        // the trades waiting to be written are in the unit used until now
+        let _ = trades::cache::flush_all_intraday_trades_cache();
+    }
     SIZE_CALC_UNIT.store(v as u8, Ordering::Relaxed);
 }
 
@@ -738,6 +742,48 @@ impl TickerInfo {
         self.contract_size
             .map(f32::from)
             .or_else(|| Self::default_contract_size(&self.ticker))
+    }
+
+    /// What one unit of a trade's size on disk is in quote mode.
+    fn quote_factor(&self, price: Price) -> f64 {
+        match self.exchange() {
+            // its adapter gives coins in either mode
+            Exchange::CoinbaseSpot => 1.0,
+            // contracts on disk, USD in quote mode
+            Exchange::OkexInverse => f64::from(self.effective_contract_size().unwrap_or(1.0)),
+            _ if self.market_type() == MarketKind::InversePerps => 1.0,
+            _ => price.units as f64 / 10f64.powi(Price::PRICE_SCALE),
+        }
+    }
+
+    /// The size of a trade in the unit sizes are shown in, from the one kept on disk (coins for
+    /// linear and spot markets). Not rounded, so that `stored_qty` can undo it.
+    pub fn shown_qty(&self, stored: f32, price: Price, unit: SizeUnit) -> f32 {
+        match unit {
+            SizeUnit::Base => stored,
+            SizeUnit::Quote => (f64::from(stored) * self.quote_factor(price)) as f32,
+        }
+    }
+
+    /// The size to keep on disk, whatever unit sizes are shown in: the inverse of `shown_qty`.
+    pub fn stored_qty(&self, shown: f32, price: Price, unit: SizeUnit) -> f32 {
+        let factor = self.quote_factor(price);
+        if unit == SizeUnit::Base || factor <= 0.0 {
+            return shown;
+        }
+        let qty = f64::from(shown) / factor;
+        if !qty.is_finite() || qty <= 0.0 {
+            return qty as f32;
+        }
+        // Exchanges give sizes of a few digits: take back the one that lies within the
+        // rounding error of an f32, so that it equals the same trade read in base mode.
+        let scale = 10f64.powi(5 - qty.log10().floor() as i32);
+        let digits = (qty * scale).round() / scale;
+        if (digits - qty).abs() <= qty * 3e-7 {
+            digits as f32
+        } else {
+            qty as f32
+        }
     }
 }
 

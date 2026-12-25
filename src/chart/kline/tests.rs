@@ -4684,3 +4684,28 @@ fn test_footprint_chart_reads_only_the_cache_of_its_own_market() {
     update(&mut binance);
     assert_eq!(loaded_hours(&binance), 0);
 }
+
+#[test]
+fn test_an_aggregated_footprint_gives_nothing_to_the_file_of_its_ticker() {
+    let trade = |time| Trade {
+        time,
+        is_sell: false,
+        price: Price::from_f32(100.0),
+        qty: 1.0,
+    };
+    let mut chart = make_test_chart();
+    chart.raw_trades = vec![trade(500), trade(1_000), trade(1_500)];
+    let footprint = |aggregate| KlineChartKind::Footprint {
+        clusters: Default::default(),
+        scaling: Default::default(),
+        studies: vec![],
+        show_bottom_volume: false,
+        aggregate,
+        aggregate_exchanges: data::chart::kline::default_aggregate_exchanges(),
+        history_lookback_days: None,
+    };
+    chart.kind = footprint(false);
+    assert_eq!(chart.own_trades_since(1_000).len(), 2);
+    chart.kind = footprint(true);
+    assert!(chart.own_trades_since(1_000).is_empty());
+}

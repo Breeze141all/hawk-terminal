@@ -861,11 +861,7 @@ async fn handle_depth_and_trades_payload<S>(
                 for hl_trade in trades {
                     let price =
                         Price::from_f32(hl_trade.px).round_to_min_tick(ticker_info.min_ticksize);
-                    let qty = if size_in_quote_ccy {
-                        (hl_trade.sz * hl_trade.px).round()
-                    } else {
-                        hl_trade.sz
-                    };
+                    let qty = ticker_info.shown_qty(hl_trade.sz, price, volume_size_unit());
                     let trade = Trade {
                         time: hl_trade.time,
                         is_sell: hl_trade.side == "A",
@@ -1374,7 +1370,7 @@ pub async fn fetch_intraday_trades(
     )
     .await?;
 
-    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    let unit = volume_size_unit();
 
     let mut trades: Vec<Trade> = raw_trades
         .into_iter()
@@ -1383,12 +1379,9 @@ pub async fn fetch_intraday_trades(
                 return None;
             }
             let price_f32 = item.px.parse::<f32>().ok()?;
-            let mut qty = item.sz.parse::<f32>().ok()?;
-            if size_in_quote_ccy {
-                qty = (qty * price_f32).round();
-            }
             let is_sell = item.side == "A";
             let price = Price::from_f32(price_f32).round_to_min_tick(ticker_info.min_ticksize);
+            let qty = ticker_info.shown_qty(item.sz.parse::<f32>().ok()?, price, unit);
 
             Some(Trade {
                 time: item.time,

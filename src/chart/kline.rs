@@ -1075,6 +1075,21 @@ impl KlineChart {
         }
     }
 
+    /// The trades since `day_start` that may go into the cache file of this chart's ticker.
+    ///
+    /// None for an aggregated footprint: it holds the trades of several exchanges, and the file
+    /// is what every other chart of the ticker reads.
+    fn own_trades_since(&self, day_start: u64) -> Vec<Trade> {
+        if self.is_aggregate_footprint() {
+            return Vec::new();
+        }
+        self.raw_trades
+            .iter()
+            .filter(|t| t.time >= day_start)
+            .copied()
+            .collect()
+    }
+
     pub fn insert_trades_buffer(&mut self, trades_buffer: &[Trade]) {
         if let (Some(last_existing), Some(first_incoming)) =
             (self.raw_trades.last(), trades_buffer.first())
@@ -1319,12 +1334,7 @@ impl KlineChart {
 
         if let Some(day_start_dt) = today.and_hms_opt(0, 0, 0) {
             let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
-            let today_trades: Vec<Trade> = self
-                .raw_trades
-                .iter()
-                .filter(|t| t.time >= day_start)
-                .copied()
-                .collect();
+            let today_trades = self.own_trades_since(day_start);
             if !today_trades.is_empty() {
                 let exchange_folder = match self.ticker_info.exchange() {
                     exchange::adapter::Exchange::BinanceSpot
