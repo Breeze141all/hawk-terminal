@@ -425,17 +425,18 @@ pub fn load_saved_state() -> SavedState {
             state_to_saved_state(state)
         }
         Err(e) => {
-            log::info!(
-                "No existing state found ({}). Initializing default Hawk template...",
-                e
-            );
+            log::info!("No state loaded ({e}). Initializing default Hawk template...");
 
             let mut state = data::default_state();
             if state.layout_manager.active_layout.is_none() {
                 state.layout_manager.active_layout = Some("Hawk".to_string());
             }
 
-            if let Ok(json) = serde_json::to_string_pretty(&state) {
+            // A file still in place holds layouts that could not be read this time: the
+            // defaults are only shown, not written over it.
+            if !data::data_path(Some(data::SAVED_STATE_PATH)).exists()
+                && let Ok(json) = serde_json::to_string_pretty(&state)
+            {
                 let _ = data::write_json_to_file(&json, data::SAVED_STATE_PATH);
             }
 

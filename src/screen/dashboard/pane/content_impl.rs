@@ -451,10 +451,10 @@ impl Content {
                 },
                 data::chart::Study::Heatmap(studies),
             ) => {
-                chart
-                    .as_mut()
-                    .expect("heatmap chart not initialized")
-                    .studies = studies.clone();
+                // a pane still waiting for its chart takes them when the chart is made
+                if let Some(chart) = chart {
+                    chart.studies = studies.clone();
+                }
                 *previous = studies;
             }
             #[cfg(feature = "shader-heatmap")]
@@ -466,17 +466,15 @@ impl Content {
                 },
                 data::chart::Study::Heatmap(studies),
             ) => {
-                chart
-                    .as_mut()
-                    .expect("shader heatmap chart not initialized")
-                    .studies = studies.clone();
+                if let Some(chart) = chart {
+                    chart.studies = studies.clone();
+                }
                 *previous = studies;
             }
             (Content::Kline { chart, kind, .. }, data::chart::Study::Footprint(studies)) => {
-                chart
-                    .as_mut()
-                    .expect("kline chart not initialized")
-                    .set_studies(studies.clone());
+                if let Some(chart) = chart {
+                    chart.set_studies(studies.clone());
+                }
                 if let data::chart::KlineChartKind::Footprint {
                     studies: k_studies, ..
                 } = kind

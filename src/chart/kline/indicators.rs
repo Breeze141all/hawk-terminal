@@ -59,10 +59,8 @@ impl KlineChart {
             }
         }
 
-        if let Some(indi) = self.indicators[KlineIndicator::MarketPulse].as_mut() {
-            indi.on_spot_klines(klines);
-        }
-        if let Some(indi) = self.indicators[KlineIndicator::CvdDivergence].as_mut() {
+        // One download serves every indicator that asked for spot candles.
+        for indi in self.indicators.values_mut().flatten() {
             indi.on_spot_klines(klines);
         }
     }

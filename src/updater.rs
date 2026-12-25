@@ -1,5 +1,5 @@
 use base64::Engine as _;
-use log::{info, warn};
+use log::info;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -209,7 +209,7 @@ pub enum UpdateStatus {
     ReadyToInstall {
         release: RemoteRelease,
         installer_path: PathBuf,
-        backup_path: Option<PathBuf>,
+        backup: Result<PathBuf, String>,
     },
     Error(String),
 }
@@ -267,6 +267,38 @@ pub async fn check_for_updates() -> Result<Option<RemoteRelease>, String> {
     }
 }
 
+/// Every JSON file the user would miss.
+const USER_JSON_FILES: [&str; 5] = [
+    data::SAVED_STATE_PATH,
+    "alerts.json",
+    data::DRAWINGS_PATH,
+    data::DRAWING_TEMPLATES_PATH,
+    "journal.json",
+];
+
+/// Copies the user's JSON files from `base_dir` into `backup_path`, over any copied before.
+/// An error names every file that is not in the backup.
+fn back_up_json_files(base_dir: &Path, backup_path: &Path) -> Result<(), String> {
+    let failed: Vec<String> = USER_JSON_FILES
+        .iter()
+        .filter(|name| base_dir.join(name).is_file())
+        .filter_map(|name| {
+            let error = std::fs::copy(base_dir.join(name), backup_path.join(name)).err()?;
+            Some(format!("{name}: {error}"))
+        })
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join(", "))
+    }
+}
+
+/// Brings the JSON files of a backup made earlier up to date.
+pub fn refresh_user_data_backup(backup_path: &Path) -> Result<(), String> {
+    back_up_json_files(&data::data_path(None), backup_path)
+}
+
 /// Creates a full backup of all user configuration and state in `%APPDATA%\hawk-terminal\backups\`.
 pub fn create_user_data_backup() -> Result<PathBuf, String> {
     let base_dir = data::data_path(None);
@@ -282,29 +314,14 @@ pub fn create_user_data_backup() -> Result<PathBuf, String> {
     std::fs::create_dir_all(&backup_path)
         .map_err(|e| format!("Failed to create backup directory: {e}"))?;
 
-    // Copy critical JSON files
-    let json_files = [
-        "saved-state.json",
-        "alerts.json",
-        "drawings.json",
-        "drawing-templates.json",
-    ];
-
-    for file_name in json_files {
-        let src = base_dir.join(file_name);
-        if src.exists() && src.is_file() {
-            let dst = backup_path.join(file_name);
-            if let Err(e) = std::fs::copy(&src, &dst) {
-                warn!("Failed to backup {file_name}: {e}");
-            }
-        }
-    }
+    back_up_json_files(&base_dir, &backup_path)?;
 
     // Recursively copy journal images if present
     let journal_imgs_src = base_dir.join(data::JOURNAL_IMAGES_DIR);
     if journal_imgs_src.exists() && journal_imgs_src.is_dir() {
         let journal_imgs_dst = backup_path.join(data::JOURNAL_IMAGES_DIR);
-        let _ = copy_dir_all(&journal_imgs_src, &journal_imgs_dst);
+        copy_dir_all(&journal_imgs_src, &journal_imgs_dst)
+            .map_err(|e| format!("Failed to back up journal images: {e}"))?;
     }
 
     info!("Successfully created user data backup at {:?}", backup_path);
@@ -492,6 +509,29 @@ mod tests {
         assert!(!is_newer_version("0.9.6", "0.9.6"));
         assert!(!is_newer_version("0.9.7", "0.9.6"));
         assert!(!is_newer_version("1.0.0", "0.9.9"));
+    }
+
+    #[test]
+    fn test_backup_holds_every_user_file_and_says_what_it_lacks() {
+        let (base, backup) = (scratch_dir(), scratch_dir());
+        for name in USER_JSON_FILES {
+            std::fs::write(base.join(name), format!("first {name}")).unwrap();
+        }
+        assert!(USER_JSON_FILES.contains(&"journal.json"));
+        back_up_json_files(&base, &backup).unwrap();
+
+        // the state saved right before the installer starts replaces the older copy
+        std::fs::write(base.join(data::SAVED_STATE_PATH), "second").unwrap();
+        std::fs::remove_file(base.join("alerts.json")).unwrap();
+        back_up_json_files(&base, &backup).unwrap();
+        let copied = |name: &str| std::fs::read_to_string(backup.join(name)).unwrap();
+        assert_eq!(copied(data::SAVED_STATE_PATH), "second");
+        assert_eq!(copied("journal.json"), "first journal.json");
+
+        let error = back_up_json_files(&base, &backup.join("missing")).unwrap_err();
+        assert!(error.contains("journal.json"), "{error}");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&backup);
     }
 
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

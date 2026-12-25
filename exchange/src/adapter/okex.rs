@@ -34,8 +34,9 @@ use std::{
 use tokio::sync::Mutex;
 
 use crate::trades::cache::{
-    USE_BINARY_CACHE, load_intraday_trades_from_cache_async, load_raw_trades_from_cache_async,
-    save_raw_trades_to_cache_async, slice_cached_trades,
+    USE_BINARY_CACHE, is_whole_day, join_okx_archives, load_intraday_trades_from_cache_async,
+    load_okx_archive, load_raw_trades_from_cache_async, okx_archive_bin_path,
+    save_raw_trades_to_cache_async, save_trades_to_file, slice_cached_trades,
 };
 
 const WS_DOMAIN: &str = "ws.okx.com";
@@ -256,12 +257,17 @@ pub fn connect_market_stream(
                                                 for de_trade in &de_trade_vec {
                                                     let price = Price::from_f32(de_trade.price)
                                                         .round_to_min_tick(ticker_info.min_ticksize);
-                                                    let qty = calc_qty(
+                                                    let stored = calc_qty(
                                                         de_trade.qty,
                                                         de_trade.price,
-                                                        size_in_quote_ccy,
+                                                        false,
                                                         contract_size,
                                                         market_type,
+                                                    );
+                                                    let qty = ticker_info.shown_qty(
+                                                        stored,
+                                                        price,
+                                                        volume_size_unit(),
                                                     );
 
                                                     let trade = Trade {
@@ -909,6 +915,7 @@ pub async fn fetch_intraday_trades(
     Ok(Vec::new())
 }
 
+/// Trades of a UTC day, put together from the two OKX archives that share it.
 pub async fn get_hist_trades(
     ticker_info: TickerInfo,
     date: chrono::NaiveDate,
@@ -925,6 +932,65 @@ pub async fn get_hist_trades(
         return Ok(trades);
     }
 
+    let archive = get_archive(ticker_info, date, &base_path).await?;
+
+    // The rest of the day, from 16:00 UTC, is in the next file once that one is closed.
+    let next_date = date.succ_opt().unwrap_or(date);
+    let next_archive = if is_archive_closed(next_date, chrono::Utc::now()) {
+        get_archive(ticker_info, next_date, &base_path)
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!("OKX trades after 16:00 UTC of {date} are unavailable: {e}");
+                Vec::new()
+            })
+    } else {
+        Vec::new()
+    };
+
+    tokio::task::spawn_blocking(move || join_okx_archives(date, archive, &next_archive))
+        .await
+        .map_err(|e| AdapterError::ParseError(format!("Join error reading OKX archives: {e}")))
+}
+
+/// The archive of `date` ends at 16:00 UTC of that date.
+fn is_archive_closed(date: chrono::NaiveDate, now: chrono::DateTime<chrono::Utc>) -> bool {
+    date.and_hms_opt(16, 0, 0)
+        .is_some_and(|end| now >= end.and_utc())
+}
+
+/// One archive file, from the cache or downloaded.
+async fn get_archive(
+    ticker_info: TickerInfo,
+    date: chrono::NaiveDate,
+    base_path: &Path,
+) -> Result<Vec<Trade>, AdapterError> {
+    let path = base_path.to_path_buf();
+    if USE_BINARY_CACHE
+        && let Ok(Some(trades)) =
+            tokio::task::spawn_blocking(move || load_okx_archive(&path, &ticker_info, date)).await
+    {
+        return Ok(trades);
+    }
+
+    let trades = download_archive(ticker_info, date).await?;
+
+    if USE_BINARY_CACHE && !trades.is_empty() {
+        let path = okx_archive_bin_path(base_path, &ticker_info, date);
+        let to_save = trades.clone();
+        let saved =
+            tokio::task::spawn_blocking(move || save_trades_to_file(&path, &ticker_info, &to_save))
+                .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            log::warn!("Failed to save the OKX archive of {date}: {saved:?}");
+        }
+    }
+    Ok(trades)
+}
+
+async fn download_archive(
+    ticker_info: TickerInfo,
+    date: chrono::NaiveDate,
+) -> Result<Vec<Trade>, AdapterError> {
     let ticker = ticker_info.ticker;
     let (symbol_str, _) = ticker.to_full_symbol_and_type();
 
@@ -952,7 +1018,7 @@ pub async fn get_hist_trades(
     }
 
     let body = resp.bytes().await.map_err(AdapterError::FetchError)?;
-    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    let unit = volume_size_unit();
     let min_ticksize = ticker_info.min_ticksize;
     let contract_size = ticker_info.effective_contract_size();
     let (_, market_type) = ticker_info.ticker.to_full_symbol_and_type();
@@ -1038,15 +1104,9 @@ pub async fn get_hist_trades(
                     None => continue,
                 };
 
-                let qty = calc_qty(
-                    raw_qty,
-                    price_f32,
-                    size_in_quote_ccy,
-                    contract_size,
-                    market_type,
-                );
-
+                let stored = calc_qty(raw_qty, price_f32, false, contract_size, market_type);
                 let price = Price::from_f32(price_f32).round_to_min_tick(min_ticksize);
+                let qty = ticker_info.shown_qty(stored, price, unit);
 
                 trades.push(Trade {
                     time,
@@ -1058,22 +1118,12 @@ pub async fn get_hist_trades(
         }
 
         trades.sort_by_key(|t| t.time);
-        trades.dedup_by(|a, b| a.time == b.time && a.price == b.price && a.qty == b.qty);
         Ok(trades)
     })
     .await
     .map_err(|e| {
         AdapterError::ParseError(format!("Join error during OKX trades parsing: {e}"))
     })??;
-
-    if USE_BINARY_CACHE
-        && !trades.is_empty()
-        && let Err(e) =
-            save_raw_trades_to_cache_async(base_path.clone(), ticker_info, date, trades.clone())
-                .await
-    {
-        log::warn!("Failed to save OKX binary cache: {e}");
-    }
 
     Ok(trades)
 }
@@ -1164,23 +1214,16 @@ pub async fn fetch_trades(
     if is_recent
         && let Some(cached) =
             load_intraday_trades_from_cache_async(data_path.clone(), ticker_info, from_date).await
-        && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
+        && is_whole_day(&cached, from_date)
     {
-        let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
-        let day_end = day_start + 86_400_000 - 1;
-        let is_full = !cached.is_empty()
-            && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
-            && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
-        if is_full {
-            let _ = save_raw_trades_to_cache_async(
-                data_path.clone(),
-                ticker_info,
-                from_date,
-                cached.clone(),
-            )
-            .await;
-            return Ok((cached, next_day_start));
-        }
+        let _ = save_raw_trades_to_cache_async(
+            data_path.clone(),
+            ticker_info,
+            from_date,
+            cached.clone(),
+        )
+        .await;
+        return Ok((cached, next_day_start));
     }
 
     match get_hist_trades(ticker_info, from_date, data_path.clone()).await {
@@ -1301,5 +1344,13 @@ mod tests {
         assert_eq!(timeframe_to_okx_bar(Timeframe::W1), Some("1Wutc"));
         assert_eq!(timeframe_to_okx_bar(Timeframe::MN1), Some("1Mutc"));
         assert_eq!(timeframe_to_okx_bar(Timeframe::MS100), None);
+    }
+
+    #[test]
+    fn test_archive_is_requested_only_after_it_closes() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 22).unwrap();
+        let at = |h, m| date.and_hms_opt(h, m, 0).unwrap().and_utc();
+        assert!(!super::is_archive_closed(date, at(15, 59)));
+        assert!(super::is_archive_closed(date, at(16, 0)));
     }
 }

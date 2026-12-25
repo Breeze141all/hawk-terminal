@@ -1,8 +1,7 @@
 use std::{
     fs,
     io::{self, Write},
-    path::PathBuf,
-    process,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
 };
@@ -45,7 +44,7 @@ pub fn setup(is_debug: bool) -> Result<(), Error> {
         io_sink = io_sink.chain(std::io::stdout());
     } else {
         let log_path = data::log::path()?;
-        initial_rotation(&log_path)?;
+        rotate(&log_path)?;
 
         let logger: Box<dyn Write + Send> = Box::new(BackgroundLogger::new(log_path)?);
 
@@ -100,7 +99,8 @@ pub fn setup(is_debug: bool) -> Result<(), Error> {
     Ok(())
 }
 
-fn initial_rotation(log_path: &PathBuf) -> io::Result<()> {
+/// Makes the log at `log_path` the previous one, in place of the one before it.
+fn rotate(log_path: &Path) -> io::Result<()> {
     let path = PathBuf::from(".");
 
     let dir = log_path.parent().unwrap_or(&path);
@@ -130,7 +130,7 @@ impl BackgroundLogger {
         let thread_handle = thread::Builder::new()
             .name("logger-thread".to_string())
             .spawn(move || {
-                let mut logger = match Logger::new(&path) {
+                let mut logger = match Logger::new(path, MAX_LOG_FILE_SIZE) {
                     Ok(logger) => logger,
                     Err(e) => {
                         eprintln!("Failed to initialize logger: {}", e);
@@ -185,24 +185,48 @@ impl Drop for BackgroundLogger {
     }
 }
 
+/// Writes the log and keeps it under `max_size`: a full one becomes the previous log and a new
+/// one is begun. Logging never ends the app, whatever fills the file.
 struct Logger {
-    file: fs::File,
+    path: PathBuf,
+    /// `None` while no log can be opened; what is logged then is lost.
+    file: Option<fs::File>,
     current_size: u64,
+    max_size: u64,
 }
 
 impl Logger {
-    fn new(path: &PathBuf) -> io::Result<Self> {
+    fn new(path: PathBuf, max_size: u64) -> io::Result<Self> {
+        let (file, current_size) = Self::open(&path)?;
+        Ok(Logger {
+            path,
+            file: Some(file),
+            current_size,
+            max_size,
+        })
+    }
+
+    fn open(path: &Path) -> io::Result<(fs::File, u64)> {
         let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
-
         let size = file.metadata()?.len();
+        Ok((file, size))
+    }
 
-        Ok(Logger {
-            file,
-            current_size: size,
-        })
+    /// Begins a new file. If the full one cannot be moved away, it is written no further.
+    fn begin_new_file(&mut self) {
+        // closed first: Windows moves no file that is open without sharing
+        self.file = None;
+        self.current_size = 0;
+        match rotate(&self.path).and_then(|()| Self::open(&self.path)) {
+            Ok((file, size)) => {
+                self.file = Some(file);
+                self.current_size = size;
+            }
+            Err(e) => eprintln!("The log is full and cannot be rotated: {e}"),
+        }
     }
 }
 
@@ -210,28 +234,53 @@ impl Write for Logger {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let buf_len = buf.len() as u64;
 
-        if self.current_size + buf_len > MAX_LOG_FILE_SIZE {
-            let timestamp = chrono::Local::now().format("%H:%M:%S%.3f");
-            let error_msg = format!(
-                "\n{}:FATAL -- Log file size would exceed the maximum allowed size of {} bytes\n",
-                timestamp, MAX_LOG_FILE_SIZE
-            );
-
-            eprintln!("{error_msg}");
-
-            let _ = self.file.write_all(error_msg.as_bytes());
-            let _ = self.file.flush();
-
-            process::abort();
+        if self.current_size + buf_len > self.max_size {
+            self.begin_new_file();
         }
 
-        let bytes = self.file.write(buf)?;
+        // counted while there is no file too, so that opening one is tried again now and then
+        let bytes = match &mut self.file {
+            Some(file) => file.write(buf)?,
+            None => buf.len(),
+        };
         self.current_size += bytes as u64;
 
         Ok(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.file.as_mut().map_or(Ok(()), fs::File::flush)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_log_becomes_the_previous_one_and_logging_goes_on() {
+        let dir = std::env::temp_dir().join(format!("hawk-logger-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hawk-current.log");
+        let previous = dir.join("hawk-previous.log");
+
+        let mut logger = Logger::new(path.clone(), 100).unwrap();
+        for line in 0..35 {
+            logger
+                .write_all(format!("line {line:04}\n").as_bytes())
+                .unwrap();
+        }
+        logger.flush().unwrap();
+        let (now, before) = (
+            fs::read_to_string(&path).unwrap(),
+            fs::read_to_string(&previous).unwrap(),
+        );
+        assert!(now.ends_with("line 0034\n") && now.len() <= 100, "{now}");
+        assert!(
+            before.starts_with("line 0020") && before.len() == 100,
+            "{before}"
+        );
+        drop(logger);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

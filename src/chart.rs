@@ -1272,10 +1272,6 @@ fn request_fetch(handler: &mut RequestHandler, range: FetchRange) -> Option<Acti
             Some(Action::RequestFetch(fetch))
         }
         Ok(None) | Err(ReqError::Overlaps) => None,
-        Err(reason) => {
-            log::warn!("Failed to request {:?}: {}", range, reason);
-            None
-        }
     }
 }
 

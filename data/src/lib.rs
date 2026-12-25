@@ -7,11 +7,12 @@ pub mod layout;
 pub mod log;
 pub mod metadata;
 pub mod panel;
+pub mod quant_monitor;
 pub mod tickers_table;
 pub mod util;
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub use metadata::{MarketMetadata, MetadataSource};
@@ -173,15 +174,90 @@ pub enum InternalError {
     Layout(String),
 }
 
+/// On Windows, antivirus, backup and sync tools briefly hold files open, which shows up as
+/// sharing/access-denied errors (32/5).
+fn is_briefly_locked(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(5) | Some(32))
+}
+
+const MAX_LOCK_RETRIES: u32 = 16;
+
+fn lock_retry_pause(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(5 * u64::from(attempt))
+}
+
+/// Reads a user data file, waiting out a brief lock like `write_file_atomic` does.
+fn read_user_file(path: &Path) -> std::io::Result<String> {
+    let mut attempt = 0u32;
+    loop {
+        match std::fs::read_to_string(path) {
+            Err(e) if is_briefly_locked(&e) && attempt < MAX_LOCK_RETRIES => {
+                attempt += 1;
+                std::thread::sleep(lock_retry_pause(attempt));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Files that exist but could not be read this session, so what they hold is not in memory.
+/// The first save to one moves it aside instead of overwriting it.
+static UNREAD_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// What went wrong while loading user data, for the user to see; see `take_load_problems`.
+static LOAD_PROBLEMS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn report_load_problem(problem: String) {
+    warn!("{problem}");
+    LOAD_PROBLEMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(problem);
+}
+
+/// The problems met while loading user data since the last call.
+pub fn take_load_problems() -> Vec<String> {
+    std::mem::take(&mut LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn mark_unread(path: &Path, error: &std::io::Error) {
+    report_load_problem(format!(
+        "'{}' could not be read ({error}). It is kept: the next save moves it aside.",
+        path.display()
+    ));
+    let mut unread = UNREAD_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if !unread.iter().any(|p| p == path) {
+        unread.push(path.to_path_buf());
+    }
+}
+
+/// Moves `path` aside if it could not be read this session; an error means it is still there
+/// and must not be overwritten.
+fn set_unread_file_aside(path: &Path) -> std::io::Result<()> {
+    let mut unread = UNREAD_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(index) = unread.iter().position(|p| p == path) else {
+        return Ok(());
+    };
+    if path.exists() && quarantine_corrupt_file(path).is_none() {
+        return Err(std::io::Error::other(format!(
+            "'{}' could not be read earlier and cannot be moved aside; it is not overwritten",
+            path.display()
+        )));
+    }
+    unread.swap_remove(index);
+    Ok(())
+}
+
 /// Loads a JSON array from `path`. A missing file yields an empty list. A file that exists but
-/// cannot be parsed is moved aside (never silently discarded) so the next save cannot overwrite
-/// the user's data.
+/// cannot be read or parsed is moved aside (never silently discarded), at once or before the
+/// next save, so that save cannot overwrite the user's data.
 fn load_json_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
-    let contents = match std::fs::read_to_string(path) {
+    let contents = match read_user_file(path) {
         Ok(contents) => contents,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => {
-            warn!("Failed to read '{}': {}", path.display(), e);
+            mark_unread(path, &e);
             return Vec::new();
         }
     };
@@ -189,8 +265,14 @@ fn load_json_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
     match serde_json::from_str(&contents) {
         Ok(items) => items,
         Err(e) => {
-            warn!("Failed to parse '{}': {}", path.display(), e);
-            quarantine_corrupt_file(path);
+            report_load_problem(match quarantine_corrupt_file(path) {
+                Some(aside) => format!(
+                    "'{}' is damaged ({e}). It is kept as '{}'.",
+                    path.display(),
+                    aside.display()
+                ),
+                None => format!("'{}' is damaged ({e})", path.display()),
+            });
             Vec::new()
         }
     }
@@ -230,7 +312,9 @@ fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn write_json_to_file(json: &str, file_name: &str) -> std::io::Result<()> {
-    write_file_atomic(&data_path(Some(file_name)), json.as_bytes())
+    let path = data_path(Some(file_name));
+    set_unread_file_aside(&path)?;
+    write_file_atomic(&path, json.as_bytes())
 }
 
 /// Writes via a unique temp file in the same directory and persists it atomically.
@@ -263,14 +347,11 @@ fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         match tmp.persist(path) {
             Ok(_) => return Ok(()),
             Err(err) => {
-                // On Windows, external readers or AV scanners can briefly hold a handle
-                // causing sharing/access-denied errors (32/5). Retry briefly with the same temp file.
-                let is_retryable = err.error.kind() == std::io::ErrorKind::PermissionDenied
-                    || matches!(err.error.raw_os_error(), Some(5) | Some(32));
-                if is_retryable && attempt < 16 {
+                // Retry briefly with the same temp file.
+                if is_briefly_locked(&err.error) && attempt < MAX_LOCK_RETRIES {
                     attempt += 1;
                     tmp = err.file;
-                    std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt)));
+                    std::thread::sleep(lock_retry_pause(attempt));
                     continue;
                 }
                 return Err(err.error);
@@ -282,23 +363,20 @@ fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 pub fn read_from_file(file_name: &str) -> Result<State, Box<dyn std::error::Error>> {
     let path = data_path(Some(file_name));
 
-    let file_open_result = File::open(&path);
-    let mut file = match file_open_result {
-        Ok(file) => file,
-        Err(e) => return Err(Box::new(e)),
+    let contents = match read_user_file(&path) {
+        Ok(contents) => contents,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                mark_unread(&path, &e);
+            }
+            return Err(Box::new(e));
+        }
     };
-
-    let mut contents = String::new();
-    if let Err(e) = file.read_to_string(&mut contents) {
-        return Err(Box::new(e));
-    }
 
     match serde_json::from_str(&contents) {
         Ok(state) => Ok(state),
         Err(e) => {
             // If parsing fails, backup the file
-            drop(file); // Close the file before renaming
-
             // Create backup file with different name to prevent overwriting it
             let backup_file_name = if let Some(pos) = file_name.rfind('.') {
                 format!("{}_old{}", &file_name[..pos], &file_name[pos..])
@@ -371,38 +449,46 @@ fn ensure_migration_from_legacy(hawk_dir: &Path, flowsurface_dir: &Path) {
     if MIGRATION_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    if !flowsurface_dir.exists() || !flowsurface_dir.is_dir() {
+    migrate_from_legacy(hawk_dir, flowsurface_dir);
+}
+
+/// Copies the user's files from the legacy folder into a data folder that is not in use yet.
+///
+/// The app writes a real `saved-state.json` on its first start, so once there is one the folder
+/// is the user's: a list of 2 bytes in it is one they emptied (`[]`), not an installer's stub,
+/// and must stay empty.
+fn migrate_from_legacy(hawk_dir: &Path, flowsurface_dir: &Path) {
+    let is_stub = |path: &Path| std::fs::metadata(path).map_or(true, |m| m.len() <= 2);
+    if !flowsurface_dir.is_dir() || !is_stub(&hawk_dir.join(SAVED_STATE_PATH)) {
         return;
     }
     let _ = std::fs::create_dir_all(hawk_dir);
 
+    // the state last: it marks the folder as in use, so an interrupted copy starts over
     let critical_files = [
-        "saved-state.json",
         "drawings.json",
         "alerts.json",
         "drawing-templates.json",
         "journal.json",
         "metadata-cache.json",
+        SAVED_STATE_PATH,
     ];
-
-    for file_name in critical_files {
-        let src = flowsurface_dir.join(file_name);
-        let dst = hawk_dir.join(file_name);
-        if src.exists() && src.is_file() {
-            let should_copy = match std::fs::metadata(&dst) {
-                Ok(m) => m.len() <= 2,
-                Err(_) => true,
-            };
-            if should_copy {
-                let _ = std::fs::copy(&src, &dst);
-            }
-        }
-    }
 
     let src_journal = flowsurface_dir.join("journal_images");
     let dst_journal = hawk_dir.join("journal_images");
     if src_journal.exists() && !dst_journal.exists() {
         let _ = copy_dir_all_recursive(&src_journal, &dst_journal);
+    }
+
+    for file_name in critical_files {
+        let src = flowsurface_dir.join(file_name);
+        let dst = hawk_dir.join(file_name);
+        if src.is_file()
+            && is_stub(&dst)
+            && let Err(e) = std::fs::copy(&src, &dst)
+        {
+            warn!("Failed to migrate '{}': {e}", src.display());
+        }
     }
 }
 
@@ -422,11 +508,16 @@ fn copy_dir_all_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Where `path_name` lies in a data folder chosen by the user.
+fn path_in(folder: &Path, path_name: Option<&str>) -> PathBuf {
+    path_name.map_or_else(|| folder.to_path_buf(), |name| folder.join(name))
+}
+
 pub fn data_path(path_name: Option<&str>) -> PathBuf {
     if let Ok(path) =
         std::env::var("HAWK_DATA_PATH").or_else(|_| std::env::var("FLOWSURFACE_DATA_PATH"))
     {
-        PathBuf::from(path)
+        path_in(Path::new(&path), path_name)
     } else if let Some(test_dir) = cargo_test_data_dir() {
         match path_name {
             Some(path_name) => test_dir.join(path_name),
@@ -454,14 +545,29 @@ pub fn data_path(path_name: Option<&str>) -> PathBuf {
     }
 }
 
-/// A per-process temp dir when this is a `cargo test` binary (it runs from `target/*/deps/`),
-/// so tests that touch the global drawing/alert/template stores never read or write the
-/// user's real data dir. The app itself (`cargo run`, installed builds) never runs from `deps/`.
+/// Whether `exe` lies where cargo puts test binaries: `target/<profile>/deps/`, and since Rust
+/// 1.100 `target/<profile>/build/<package>/<hash>/out/`. The app itself (`cargo run`, installed
+/// builds) runs from neither.
+fn is_cargo_test_exe(exe: &Path) -> bool {
+    let mut folders = exe
+        .ancestors()
+        .skip(1)
+        .map(|folder| folder.file_name().and_then(|name| name.to_str()));
+    match folders.next().flatten() {
+        Some("deps") => true,
+        // <hash>, <package>, then `build`
+        Some("out") => folders.nth(2).flatten() == Some("build"),
+        _ => false,
+    }
+}
+
+/// A per-process temp dir when this is a `cargo test` binary, so tests that touch the global
+/// drawing/alert/template stores never read or write the user's real data dir.
 fn cargo_test_data_dir() -> Option<PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let exe = std::env::current_exe().ok()?;
-        if exe.parent()?.file_name()? != "deps" {
+        if !is_cargo_test_exe(&exe) {
             return None;
         }
         let dir = std::env::temp_dir().join(format!("hawk-terminal-test-{}", std::process::id()));
@@ -566,6 +672,102 @@ mod tests {
         // Tests used to load and save the user's real drawings.json/alerts.json.
         let path = data_path(Some(DRAWINGS_PATH));
         assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+    }
+
+    #[test]
+    fn test_cargo_test_binaries_are_told_from_the_app() {
+        for exe in [
+            "/w/target/debug/deps/hawk_data-0a1b",
+            "/w/target/debug/build/hawk-data/0a1b/out/hawk_data-0a1b",
+            "/w/target/x86_64-unknown-linux-gnu/release/build/hawk-data/0a1b/out/hawk_data",
+        ] {
+            assert!(is_cargo_test_exe(Path::new(exe)), "{exe}");
+        }
+        for exe in [
+            "/w/target/debug/hawk-terminal",
+            "/w/target/release/hawk-terminal",
+            "/home/me/out/hawk-terminal",
+            "/home/me/build/hawk/out/hawk-terminal",
+            "hawk-terminal",
+        ] {
+            assert!(!is_cargo_test_exe(Path::new(exe)), "{exe}");
+        }
+    }
+
+    #[test]
+    fn test_migration_fills_a_new_folder_and_leaves_one_in_use_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let (hawk, legacy) = (root.path().join("hawk"), root.path().join("legacy"));
+        std::fs::create_dir_all(legacy.join("journal_images")).unwrap();
+        let old = r#"[{"old":true}]"#;
+        for name in [SAVED_STATE_PATH, "journal.json", "alerts.json"] {
+            std::fs::write(legacy.join(name), old).unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(hawk.join(name)).unwrap();
+
+        // an installer's empty stubs are filled
+        std::fs::create_dir_all(&hawk).unwrap();
+        std::fs::write(hawk.join("journal.json"), "[]").unwrap();
+        std::fs::write(hawk.join(SAVED_STATE_PATH), "{}").unwrap();
+        migrate_from_legacy(&hawk, &legacy);
+        for name in [SAVED_STATE_PATH, "journal.json", "alerts.json"] {
+            assert_eq!(read(name), old, "{name}");
+        }
+        assert!(hawk.join("journal_images").is_dir());
+
+        // the user deleted the last entry of a list: it stays deleted
+        std::fs::write(hawk.join("journal.json"), "[]").unwrap();
+        std::fs::remove_file(hawk.join("alerts.json")).unwrap();
+        migrate_from_legacy(&hawk, &legacy);
+        assert_eq!(read("journal.json"), "[]");
+        assert!(!hawk.join("alerts.json").exists());
+    }
+
+    #[test]
+    fn test_a_file_that_could_not_be_read_is_never_overwritten() {
+        // a folder in the file's place: it exists and cannot be read as a file
+        let name = "unreadable_list_test.json";
+        let path = data_path(Some(name));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("inside"), "the user's data").unwrap();
+
+        assert!(load_json_list::<u32>(&path).is_empty());
+        assert!(
+            take_load_problems()
+                .iter()
+                .any(|p| p.contains("unreadable_list_test")),
+            "the user is told"
+        );
+
+        write_json_to_file("[1]", name).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1]");
+        let aside = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| Some(e.ok()?.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("unreadable_list_test_corrupt_"))
+            })
+            .expect("the original is kept");
+        assert_eq!(
+            std::fs::read_to_string(aside.join("inside")).unwrap(),
+            "the user's data"
+        );
+
+        // from now on the file is ours again
+        write_json_to_file("[1,2]", name).unwrap();
+        assert_eq!(load_json_list::<u32>(&path), [1, 2]);
+    }
+
+    #[test]
+    fn test_files_keep_their_names_in_a_chosen_data_folder() {
+        let folder = Path::new("hawk-data");
+        assert_eq!(path_in(folder, None), folder);
+        assert_eq!(
+            path_in(folder, Some(DRAWINGS_PATH)),
+            folder.join(DRAWINGS_PATH)
+        );
     }
 
     #[test]

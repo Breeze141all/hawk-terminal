@@ -160,6 +160,30 @@ impl PriceAlert {
         }
     }
 
+    /// Moment this alert started watching the price (created, re-armed or moved).
+    fn armed_since(&self) -> u64 {
+        self.last_checked_time.unwrap_or(self.created_at)
+    }
+
+    /// Check a historical candle against this alert, using only the part of the candle that
+    /// can have happened after the alert was armed.
+    ///
+    /// A candle that was already open at that moment has a high/low that may predate the
+    /// alert, so only its close is compared.
+    fn check_historical_kline(&self, kline: &exchange::Kline, candle_end: u64) -> bool {
+        let since = self.armed_since();
+        if kline.time >= since {
+            return self.check_kline_extremes(kline);
+        }
+        if candle_end <= since {
+            return false;
+        }
+        match self.initial_price {
+            Some(initial) => self.check_trigger(initial, kline.close.to_f32_lossy()),
+            None => false,
+        }
+    }
+
     /// Check whether a kline's high/low extremes triggered this alert while offline/historical scan.
     pub fn check_kline_extremes(&self, kline: &exchange::Kline) -> bool {
         if self.status != AlertStatus::Active {
@@ -174,6 +198,66 @@ impl PriceAlert {
         let prev = self.initial_price.unwrap_or(open);
         self.check_range_trigger(prev, low, high, close)
     }
+}
+
+/// Lowest and highest price reached since the chart last saw the price.
+///
+/// A live candle update carries the high/low of the *whole* candle. Feeding those to the
+/// alerts would fire an alert on a level the candle had touched before the alert existed, so
+/// an extreme counts only when it is new compared to `known`, the chart's previous state
+/// (the same candle, or an older one if `incoming` has just opened).
+pub fn unseen_extremes(
+    known: Option<&exchange::Kline>,
+    prev_price: f32,
+    incoming: &exchange::Kline,
+) -> (f32, f32) {
+    let close = incoming.close.to_f32_lossy();
+    let mut low = prev_price.min(close);
+    let mut high = prev_price.max(close);
+
+    if let Some(known) = known {
+        let is_new_candle = incoming.time > known.time;
+        if is_new_candle || (incoming.time == known.time && incoming.low < known.low) {
+            low = low.min(incoming.low.to_f32_lossy());
+        }
+        if is_new_candle || (incoming.time == known.time && incoming.high > known.high) {
+            high = high.max(incoming.high.to_f32_lossy());
+        }
+    }
+
+    (low, high)
+}
+
+/// Candle ranges to download to find out what the price did in `start..now`.
+///
+/// Minute candles cover the first partial hour, so nothing from before `start` leaks in;
+/// hourly candles cover the rest in chunks every exchange returns in one response.
+pub fn offline_scan_ranges(start: u64, now: u64) -> Vec<(exchange::Timeframe, u64, u64)> {
+    const HOUR_MS: u64 = 3_600_000;
+    const MAX_CANDLES: u64 = 300;
+
+    if start >= now {
+        return Vec::new();
+    }
+
+    let first_full_hour = start.div_ceil(HOUR_MS) * HOUR_MS;
+    let mut ranges = Vec::new();
+    if start < first_full_hour {
+        let minute_start = exchange::Timeframe::M1.bucket_start(start);
+        ranges.push((
+            exchange::Timeframe::M1,
+            minute_start,
+            first_full_hour.min(now),
+        ));
+    }
+
+    let mut from = first_full_hour;
+    while from < now {
+        let to = from.saturating_add(MAX_CANDLES * HOUR_MS).min(now);
+        ranges.push((exchange::Timeframe::H1, from, to));
+        from = to;
+    }
+    ranges
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -269,6 +353,7 @@ impl AlertStore {
                     AlertStatus::Muted | AlertStatus::Triggered => {
                         alert.triggered_at = None;
                         alert.last_checked_time = Some(now);
+                        alert.initial_price = None;
                         AlertStatus::Active
                     }
                 };
@@ -284,6 +369,9 @@ impl AlertStore {
             let mut alerts = write_alerts();
             if let Some(alert) = alerts.iter_mut().find(|a| a.id == id) {
                 alert.target_price = price;
+                // The new level only watches the price from now on.
+                alert.last_checked_time = Some(chrono::Utc::now().timestamp_millis() as u64);
+                alert.initial_price = None;
             }
             alerts.clone()
         };
@@ -381,42 +469,50 @@ impl AlertStore {
         triggered
     }
 
+    fn matches_ticker(alert: &PriceAlert, ticker: &exchange::Ticker) -> bool {
+        match alert.ticker {
+            Some(ref t) => t == ticker,
+            None => {
+                alert
+                    .ticker_symbol
+                    .eq_ignore_ascii_case(&ticker.to_full_symbol_and_type().0)
+                    || alert
+                        .ticker_symbol
+                        .eq_ignore_ascii_case(&ticker.display_symbol_and_type().0)
+            }
+        }
+    }
+
+    /// Record that everything up to `now` was scanned for this ticker's active alerts, so the
+    /// next catch-up starts from here.
+    pub fn mark_checked(ticker: &exchange::Ticker, now: u64) {
+        let mut alerts = write_alerts();
+        for alert in alerts.iter_mut() {
+            if alert.status == AlertStatus::Active && Self::matches_ticker(alert, ticker) {
+                alert.last_checked_time = Some(now);
+                alert.initial_price = None;
+            }
+        }
+    }
+
     /// Check historical klines during offline catch-up.
     /// Returns any alerts that transitioned to Triggered.
     pub fn check_offline_klines(
         ticker: &exchange::Ticker,
+        timeframe: exchange::Timeframe,
         klines: &[exchange::Kline],
     ) -> Vec<PriceAlert> {
         let mut triggered = Vec::new();
         let snapshot_to_save = {
             let mut alerts = write_alerts();
-            let now = chrono::Utc::now().timestamp_millis() as u64;
             for alert in alerts.iter_mut() {
-                if alert.status == AlertStatus::Active {
-                    let matches = if let Some(ref t) = alert.ticker {
-                        t == ticker
-                    } else {
-                        alert
-                            .ticker_symbol
-                            .eq_ignore_ascii_case(&ticker.to_full_symbol_and_type().0)
-                            || alert
-                                .ticker_symbol
-                                .eq_ignore_ascii_case(&ticker.display_symbol_and_type().0)
-                    };
-
-                    if matches {
-                        let filter_time = alert
-                            .last_checked_time
-                            .unwrap_or(alert.created_at)
-                            .saturating_sub(3_600_000); // 1h buffer for the candle start timestamp
-                        for kline in klines {
-                            if kline.time >= filter_time && alert.check_kline_extremes(kline) {
-                                alert.trigger(Some(kline.time));
-                                triggered.push(alert.clone());
-                                break;
-                            }
-                        }
-                        alert.last_checked_time = Some(now);
+                if alert.status == AlertStatus::Active && Self::matches_ticker(alert, ticker) {
+                    let hit = klines.iter().find(|k| {
+                        alert.check_historical_kline(k, timeframe.next_bucket_start(k.time))
+                    });
+                    if let Some(kline) = hit {
+                        alert.trigger(Some(kline.time));
+                        triggered.push(alert.clone());
                     }
                 }
             }
@@ -754,5 +850,119 @@ mod tests {
                 .iter()
                 .any(|item| item.id == id)
         );
+    }
+
+    fn kline(time: u64, open: f32, high: f32, low: f32, close: f32) -> exchange::Kline {
+        exchange::Kline {
+            time,
+            open: exchange::util::Price::from_f32(open),
+            high: exchange::util::Price::from_f32(high),
+            low: exchange::util::Price::from_f32(low),
+            close: exchange::util::Price::from_f32(close),
+            volume: exchange::VolumeSplit::Total(1.0),
+        }
+    }
+
+    #[test]
+    fn test_live_candle_ignores_levels_touched_before_the_alert() {
+        let alert = PriceAlert::with_details(
+            None,
+            "BTCUSDT",
+            49_000.0,
+            Some(47_000.0),
+            AlertCondition::Crossing,
+        );
+        // The day already ranged 46100..49500 when the alert was placed at 49000.
+        let known = kline(0, 48_000.0, 49_500.0, 46_100.0, 47_000.0);
+        let fires = |incoming: &exchange::Kline| {
+            let (low, high) = unseen_extremes(Some(&known), 47_000.0, incoming);
+            alert.check_range_trigger(47_000.0, low, high, incoming.close.to_f32_lossy())
+        };
+
+        assert!(!fires(&kline(0, 48_000.0, 49_500.0, 46_100.0, 47_001.0)));
+        // The close reaches the level.
+        assert!(fires(&kline(0, 48_000.0, 49_500.0, 46_100.0, 49_010.0)));
+        // A wick between two updates makes a new high.
+        assert!(fires(&kline(0, 48_000.0, 49_600.0, 46_100.0, 47_050.0)));
+        // A candle that has just opened belongs to the alert entirely.
+        assert!(fires(&kline(
+            86_400_000, 47_000.0, 49_100.0, 46_900.0, 47_100.0
+        )));
+    }
+
+    #[test]
+    fn test_unseen_extremes_without_known_candle_uses_closes_only() {
+        let incoming = kline(0, 48_000.0, 49_500.0, 46_100.0, 47_010.0);
+        assert_eq!(
+            unseen_extremes(None, 47_000.0, &incoming),
+            (47_000.0, 47_010.0)
+        );
+    }
+
+    #[test]
+    fn test_historical_candle_open_before_the_alert_uses_its_close() {
+        const HOUR: u64 = 3_600_000;
+        let mut alert = PriceAlert::with_details(
+            None,
+            "BTCUSDT",
+            49_000.0,
+            Some(47_000.0),
+            AlertCondition::Crossing,
+        );
+        alert.last_checked_time = Some(10 * HOUR + HOUR / 2);
+
+        let touched_earlier = kline(10 * HOUR, 48_000.0, 49_500.0, 46_900.0, 47_100.0);
+        assert!(!alert.check_historical_kline(&touched_earlier, 11 * HOUR));
+
+        let closed_above = kline(10 * HOUR, 48_000.0, 49_500.0, 46_900.0, 49_200.0);
+        assert!(alert.check_historical_kline(&closed_above, 11 * HOUR));
+        assert!(!alert.check_historical_kline(&closed_above, 10 * HOUR + 1));
+
+        let next_wick = kline(11 * HOUR, 47_100.0, 49_050.0, 47_000.0, 47_200.0);
+        assert!(alert.check_historical_kline(&next_wick, 12 * HOUR));
+    }
+
+    #[test]
+    fn test_moving_an_alert_restarts_its_watch() {
+        let mut alert = PriceAlert::with_details(
+            None,
+            "TEST_MOVED_ALERT",
+            100.0,
+            Some(90.0),
+            AlertCondition::Crossing,
+        );
+        alert.last_checked_time = Some(1_000);
+        let id = alert.id;
+        AlertStore::add(alert);
+        AlertStore::update_price(id, 80.0);
+
+        let moved = AlertStore::for_symbol("TEST_MOVED_ALERT");
+        let moved = moved.iter().find(|a| a.id == id).unwrap();
+        // 80 was traded long before the alert was moved there.
+        assert!(!moved.check_historical_kline(&kline(2_000, 90.0, 91.0, 79.0, 90.0), 62_000));
+        AlertStore::remove(id);
+    }
+
+    #[test]
+    fn test_offline_scan_ranges_cover_the_gap_without_holes() {
+        const HOUR: u64 = 3_600_000;
+        let start = 100 * HOUR + 90_000;
+        let now = start + 30 * 24 * HOUR;
+        let ranges = offline_scan_ranges(start, now);
+
+        assert_eq!(
+            ranges[0],
+            (exchange::Timeframe::M1, 100 * HOUR + 60_000, 101 * HOUR)
+        );
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].2, pair[1].1);
+        }
+        assert_eq!(ranges.last().unwrap().2, now);
+        for (tf, from, to) in &ranges {
+            assert!((to - from) / tf.to_milliseconds() <= 300);
+        }
+
+        assert_eq!(offline_scan_ranges(start, start + 60_000).len(), 1);
+        assert!(offline_scan_ranges(now, now).is_empty());
     }
 }

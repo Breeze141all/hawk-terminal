@@ -10,7 +10,10 @@ use crate::chart::{
     Basis, Caches, Message, ViewState,
     indicator::{
         indicator_row,
-        kline::{FetchCtx, KlineIndicatorImpl},
+        kline::{
+            FetchCtx, KlineIndicatorImpl,
+            refill::{self, Rotation},
+        },
         plot::{PlotTooltip, mtm::MtmPlot},
     },
 };
@@ -68,6 +71,7 @@ pub struct MarketPulseIndicator {
     funding_rates: BTreeMap<u64, f32>,
     /// Futures close prices for basis calculation
     futures_closes: BTreeMap<u64, f32>,
+    rotation: Rotation,
 }
 
 impl MarketPulseIndicator {
@@ -86,6 +90,7 @@ impl MarketPulseIndicator {
             spot_klines: BTreeMap::new(),
             funding_rates: BTreeMap::new(),
             futures_closes: BTreeMap::new(),
+            rotation: Rotation::default(),
         }
     }
 
@@ -177,6 +182,26 @@ impl MarketPulseIndicator {
             // Store futures close for basis calculation
             self.futures_closes.insert(kline.time, kline.close.to_f32());
         }
+    }
+
+    /// Funding settlements missing around the loaded ones: `[newer, older]`.
+    fn missing_funding(&self, ctx: &FetchCtx) -> [Option<FetchRange>; 2] {
+        const DEFAULT_INTERVAL_MS: u64 = 8 * 3_600_000;
+
+        let mut latest = self.funding_rates.keys().rev();
+        let (Some(&first), Some(&last)) = (self.funding_rates.keys().next(), latest.next()) else {
+            let everything = FetchRange::FundingRate(ctx.prefetch_earliest, ctx.kline_latest);
+            return [Some(everything), None];
+        };
+        let interval = latest
+            .next()
+            .map_or(DEFAULT_INTERVAL_MS, |&previous| last - previous);
+
+        let newer = (last + interval <= ctx.kline_latest)
+            .then_some(FetchRange::FundingRate(last + 1, ctx.kline_latest));
+        let older = (ctx.visible_earliest < first.saturating_sub(interval))
+            .then_some(FetchRange::FundingRate(ctx.prefetch_earliest, first));
+        [newer, older]
     }
 
     /// Update basis from spot klines (basis = |futures - spot|)
@@ -333,23 +358,16 @@ impl KlineIndicatorImpl for MarketPulseIndicator {
             return None;
         }
 
-        // First priority: funding rates
-        if self.funding_rates.is_empty() {
-            return Some(FetchRange::FundingRate(
-                ctx.prefetch_earliest,
-                ctx.kline_latest,
-            ));
-        }
+        let spot = self
+            .spot_klines
+            .first_key_value()
+            .zip(self.spot_klines.last_key_value())
+            .map(|((&first, _), (&last, _))| (first, last));
+        let [spot_newer, spot_older] = refill::missing_spot_ranges(spot, ctx);
+        let [funding_newer, funding_older] = self.missing_funding(ctx);
 
-        // Second priority: spot klines for basis calculation
-        if self.spot_klines.is_empty() {
-            return Some(FetchRange::SpotKline(
-                ctx.prefetch_earliest,
-                ctx.kline_latest,
-            ));
-        }
-
-        None
+        self.rotation
+            .pick([funding_newer, spot_newer, funding_older, spot_older])
     }
 
     fn rebuild_from_source(&mut self, source: &PlotData<KlineDataPoint>) {
@@ -394,6 +412,7 @@ impl KlineIndicatorImpl for MarketPulseIndicator {
         self.raw_basis.clear();
         self.data.clear();
         self.futures_closes.clear();
+        self.spot_klines.clear();
 
         self.rebuild_from_source(source);
     }

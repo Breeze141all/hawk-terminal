@@ -171,6 +171,15 @@ impl Journal {
         }
     }
 
+    /// Writes the journal to disk; a failure is shown, since the change would otherwise be
+    /// gone after a restart without a word.
+    fn save_entries(&mut self) {
+        self.error_message = data::save_journal(&self.entries).err().map(|e| {
+            log::error!("Failed to save the journal: {e}");
+            format!("Journal not saved: {e}")
+        });
+    }
+
     pub fn is_image_modal_open(&self) -> bool {
         self.viewing_image.is_some()
     }
@@ -352,7 +361,6 @@ impl Journal {
                 // Insert newest at top
                 self.entries.insert(0, entry);
                 self.stats = JournalStats::compute(&self.entries);
-                let _ = data::save_journal(&self.entries);
 
                 // Reset form
                 self.show_add_form = false;
@@ -367,7 +375,7 @@ impl Journal {
                 self.input_notes.clear();
                 self.input_images.clear();
                 self.input_drawing_id = None;
-                self.error_message = None;
+                self.save_entries();
             }
             Message::CancelForm => {
                 self.show_add_form = false;
@@ -385,7 +393,7 @@ impl Journal {
                 }
                 self.entries.retain(|e| e.id != id);
                 self.stats = JournalStats::compute(&self.entries);
-                let _ = data::save_journal(&self.entries);
+                self.save_entries();
             }
             Message::OpenClosePrompt(id) => {
                 self.closing_id = Some(id);
@@ -415,9 +423,8 @@ impl Journal {
                     }
 
                     self.stats = JournalStats::compute(&self.entries);
-                    let _ = data::save_journal(&self.entries);
                     self.closing_id = None;
-                    self.error_message = None;
+                    self.save_entries();
                 }
             }
             Message::CancelClosePrompt => {
@@ -452,16 +459,16 @@ impl Journal {
                 result,
             } => match result {
                 Ok(file_name) => {
+                    self.error_message = None;
                     if self.show_add_form {
                         self.input_images.push(file_name);
                     } else if let Some(first) = self.entries.first_mut() {
                         first.images.push(file_name);
-                        let _ = data::save_journal(&self.entries);
+                        self.save_entries();
                     } else {
                         self.show_add_form = true;
                         self.input_images.push(file_name);
                     }
-                    self.error_message = None;
                 }
                 Err(err) => {
                     if !from_hotkey {
@@ -529,11 +536,11 @@ impl Journal {
             }
             Message::TradeImageSaved(id, result) => match result {
                 Ok(file_name) => {
+                    self.error_message = None;
                     if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
                         entry.images.push(file_name);
-                        let _ = data::save_journal(&self.entries);
+                        self.save_entries();
                     }
-                    self.error_message = None;
                 }
                 Err(err) => {
                     self.error_message = Some(err);
@@ -546,7 +553,7 @@ impl Journal {
                 if let Some(entry) = self.entries.iter_mut().find(|e| e.id == entry_id) {
                     entry.images.retain(|name| name != &image_name);
                     data::delete_journal_image_files(&image_name);
-                    let _ = data::save_journal(&self.entries);
+                    self.save_entries();
                 }
                 if let Some(viewer) = &self.viewing_image
                     && viewer.image_name == image_name
@@ -656,9 +663,7 @@ impl Journal {
                         );
                         let skipped = total.saturating_sub(added);
                         self.stats = JournalStats::compute(&self.entries);
-                        if let Err(e) = data::save_journal(&self.entries) {
-                            log::error!("Failed to save journal after import: {e}");
-                        }
+                        self.save_entries();
                         self.import_status_message = Some((
                             format!(
                                 "Import complete: {added} new trade(s) from {exchange_name} added ({skipped} duplicate(s) skipped)."

@@ -31,7 +31,7 @@ use std::{
 };
 
 use crate::trades::cache::{
-    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, load_intraday_trades_from_cache_async,
+    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, is_whole_day, load_intraday_trades_from_cache_async,
     load_raw_trades_from_cache_async, save_intraday_trades_to_cache_async,
     save_raw_trades_to_cache_async, slice_cached_trades,
 };
@@ -379,11 +379,11 @@ pub fn connect_market_stream(
                                                 for de_trade in &de_trade_vec {
                                                     let price = Price::from_f32(de_trade.price)
                                                         .round_to_min_tick(ticker_info.min_ticksize);
-                                                    let qty = if size_in_quote_ccy {
-                                                        (de_trade.qty * de_trade.price).round()
-                                                    } else {
-                                                        de_trade.qty
-                                                    };
+                                                    let qty = ticker_info.shown_qty(
+                                                        de_trade.qty,
+                                                        price,
+                                                        volume_size_unit(),
+                                                    );
 
                                                     let trade = Trade {
                                                         time: de_trade.time,
@@ -1106,7 +1106,7 @@ pub async fn fetch_intraday_trades(
         return Ok(Vec::new());
     };
 
-    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    let unit = volume_size_unit();
 
     let mut trades: Vec<Trade> = result
         .list
@@ -1117,12 +1117,9 @@ pub async fn fetch_intraday_trades(
                 return None;
             }
             let price_f32 = item.price.parse::<f32>().ok()?;
-            let mut qty = item.size.parse::<f32>().ok()?;
-            if size_in_quote_ccy {
-                qty = (qty * price_f32).round();
-            }
             let is_sell = item.side.eq_ignore_ascii_case("sell");
             let price = Price::from_f32(price_f32).round_to_min_tick(ticker_info.min_ticksize);
+            let qty = ticker_info.shown_qty(item.size.parse::<f32>().ok()?, price, unit);
 
             Some(Trade {
                 time,
@@ -1188,7 +1185,7 @@ pub async fn get_hist_trades(
     }
 
     let body = resp.bytes().await.map_err(AdapterError::FetchError)?;
-    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    let unit = volume_size_unit();
     let min_ticksize = ticker_info.min_ticksize;
 
     let trades = tokio::task::spawn_blocking(move || -> Result<Vec<Trade>, AdapterError> {
@@ -1260,16 +1257,13 @@ pub async fn get_hist_trades(
                 None => continue,
             };
 
-            let mut qty = match record.get(size_col).and_then(|q| q.parse::<f32>().ok()) {
+            let raw_qty = match record.get(size_col).and_then(|q| q.parse::<f32>().ok()) {
                 Some(q) => q,
                 None => continue,
             };
 
-            if size_in_quote_ccy {
-                qty = (qty * price_f32).round();
-            }
-
             let price = Price::from_f32(price_f32).round_to_min_tick(min_ticksize);
+            let qty = ticker_info.shown_qty(raw_qty, price, unit);
 
             trades.push(Trade {
                 time,
@@ -1280,7 +1274,6 @@ pub async fn get_hist_trades(
         }
 
         trades.sort_by_key(|t| t.time);
-        trades.dedup_by(|a, b| a.time == b.time && a.price == b.price && a.qty == b.qty);
         Ok(trades)
     })
     .await
@@ -1432,23 +1425,16 @@ pub async fn fetch_trades(
     if is_recent
         && let Some(cached) =
             load_intraday_trades_from_cache_async(data_path.clone(), ticker_info, from_date).await
-        && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
+        && is_whole_day(&cached, from_date)
     {
-        let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
-        let day_end = day_start + 86_400_000 - 1;
-        let is_full = !cached.is_empty()
-            && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
-            && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
-        if is_full {
-            let _ = save_raw_trades_to_cache_async(
-                data_path.clone(),
-                ticker_info,
-                from_date,
-                cached.clone(),
-            )
-            .await;
-            return Ok((cached, next_day_start));
-        }
+        let _ = save_raw_trades_to_cache_async(
+            data_path.clone(),
+            ticker_info,
+            from_date,
+            cached.clone(),
+        )
+        .await;
+        return Ok((cached, next_day_start));
     }
 
     match get_hist_trades(ticker_info, from_date, data_path.clone()).await {

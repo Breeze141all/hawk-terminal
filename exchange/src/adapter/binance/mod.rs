@@ -292,7 +292,7 @@ mod tests {
         save_intraday_trades_to_cache(&temp_dir, &ticker_info, day, &trades).unwrap();
 
         // 1. Fetching from base_t should return trades up to the gap at 00:00:10
-        let (batch1, next1) = fetch_trades_from_intraday_cache_or_rest(
+        let batch = fetch_trades_from_intraday_cache_or_rest(
             ticker_info,
             base_t,
             day,
@@ -301,6 +301,7 @@ mod tests {
         )
         .await
         .expect("fetch batch1 failed");
+        let (batch1, next1) = (batch.trades, batch.next_from);
         assert_eq!(batch1.len(), 2);
         assert_eq!(batch1[0].time, base_t);
         assert_eq!(batch1[1].time, base_t + 10_000);
@@ -536,8 +537,9 @@ invalid,row
         let parsed: Vec<Trade> = reader
             .records()
             .filter_map(|r| {
-                r.ok()
-                    .and_then(|rec| parse_binance_csv_record(&rec, &ticker_info, false))
+                r.ok().and_then(|rec| {
+                    parse_binance_csv_record(&rec, &ticker_info, crate::SizeUnit::Base)
+                })
             })
             .collect();
 
@@ -629,5 +631,90 @@ invalid,row
         assert_eq!(kline_path_linear, "market/stream");
         assert_eq!(kline_path_inverse, "market/stream");
         assert_eq!(kline_path_spot, "stream");
+    }
+
+    #[tokio::test]
+    #[ignore = "network: pages live Binance aggTrades"]
+    async fn test_paged_trades_add_up_to_the_candle_volume() {
+        let ticker = Ticker::new("BTCUSDT", Exchange::BinanceLinear);
+        let ticker_info = TickerInfo::new(ticker, 0.1, 0.001, None);
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let klines = fetch_klines(
+            ticker_info,
+            Timeframe::M1,
+            Some((now - 6 * 3_600_000, now - 120_000)),
+        )
+        .await
+        .unwrap();
+        let busiest = klines
+            .iter()
+            .max_by(|a, b| a.volume.total().total_cmp(&b.volume.total()))
+            .unwrap();
+
+        let end = busiest.time + 60_000;
+        let (mut from, mut volume, mut pages) = (busiest.time, 0f64, 0);
+        while from < end {
+            let page = fetch_intraday_trades_raw(ticker_info, from, Some(end - 1))
+                .await
+                .unwrap();
+            pages += 1;
+            volume += page.trades.iter().map(|t| f64::from(t.qty)).sum::<f64>();
+            match page.trades.last() {
+                Some(last) if page.has_more => from = last.time + 1,
+                _ => break,
+            }
+        }
+
+        let expected = busiest.volume.total();
+        assert!(pages > 1, "the minute fits one page, nothing was checked");
+        assert!(
+            (volume - expected).abs() < expected * 1e-4,
+            "{volume} from {pages} pages, the candle says {expected}"
+        );
+    }
+
+    #[test]
+    fn test_spot_archive_rows_with_microseconds() {
+        let spot = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceSpot),
+            0.01,
+            0.00001,
+            None,
+        );
+        let row = |time: &str, is_sell: &str| {
+            let record =
+                csv::StringRecord::from(vec!["1", "47000.00", "0.5", "1", "1", time, is_sell]);
+            parse_binance_csv_record(&record, &spot, crate::SizeUnit::Base)
+        };
+
+        let micros = row("1798060080000123", "True").unwrap();
+        assert_eq!(micros.time, 1_798_060_080_000);
+        assert!(micros.is_sell);
+
+        let millis = row("1700000000123", "false").unwrap();
+        assert_eq!(millis.time, 1_700_000_000_123);
+        assert!(!millis.is_sell);
+    }
+
+    #[test]
+    fn test_spot_symbol_of_every_exchange_format() {
+        for (symbol, exchange) in [
+            ("BTCUSDT", Exchange::BinanceLinear),
+            ("BTCUSD_PERP", Exchange::BinanceInverse),
+            ("BTCUSDT", Exchange::BybitLinear),
+            ("BTCUSD", Exchange::BybitInverse),
+            ("BTC-USDT-SWAP", Exchange::OkexLinear),
+            ("BTC-USD-SWAP", Exchange::OkexInverse),
+            ("BTC_USDT", Exchange::MexcLinear),
+            ("BTC", Exchange::HyperliquidLinear),
+            ("BTC-USD", Exchange::CoinbaseSpot),
+        ] {
+            let ticker = Ticker::new(symbol, exchange);
+            assert_eq!(
+                perp_to_spot_symbol(&ticker).as_deref(),
+                Some("BTCUSDT"),
+                "{symbol}"
+            );
+        }
     }
 }

@@ -188,7 +188,7 @@ pub fn update_modal_view<'a, Message: Clone + 'a>(
         UpdateStatus::ReadyToInstall {
             release,
             installer_path,
-            backup_path,
+            backup,
         } => {
             let ready_text = row![
                 icon_text(Icon::Checkmark, 16),
@@ -201,13 +201,16 @@ pub fn update_modal_view<'a, Message: Clone + 'a>(
             .spacing(8)
             .align_y(Alignment::Center);
 
-            let backup_info = if let Some(bp) = backup_path {
-                format!(
+            let backup_info = match backup {
+                Ok(path) => format!(
                     "✓ Створено резервну копію даних у: {}",
-                    bp.file_name().and_then(|n| n.to_str()).unwrap_or("backups")
-                )
-            } else {
-                "✓ Усі дані користувача захищено.".to_string()
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("backups")
+                ),
+                Err(error) => format!(
+                    "Резервну копію НЕ створено ({error}). Інсталятор не змінює ваших даних, але краще спершу скопіювати їх самостійно."
+                ),
             };
 
             let info_box = container(

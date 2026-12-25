@@ -84,7 +84,8 @@ struct HawkTerminal {
     updater_status: updater::UpdateStatus,
     is_update_modal_open: bool,
     cancel_download_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    backup_path: Option<std::path::PathBuf>,
+    /// The backup made when the update download began, or why there is none.
+    backup: Result<std::path::PathBuf, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +142,8 @@ enum Message {
     UpdateDownloadFinished(Result<std::path::PathBuf, String>),
     CancelDownloadUpdate,
     InstallUpdateAndRestart(std::path::PathBuf),
+    /// The same once the windows' places are known, so the session is saved before the exit.
+    InstallUpdateWithWindows(std::path::PathBuf, HashMap<window::Id, WindowSpec>),
 }
 
 impl HawkTerminal {
@@ -196,7 +199,7 @@ impl HawkTerminal {
             updater_status: updater::UpdateStatus::Idle,
             is_update_modal_open: false,
             cancel_download_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            backup_path: None,
+            backup: Err("not made yet".to_string()),
         };
 
         let edit_layouts = std::env::var("HAWK_EDIT_LAYOUTS")
@@ -221,6 +224,10 @@ impl HawkTerminal {
                 .id,
         );
         let load_layout = state.load_layout(active_layout_id.unique, main_window_id);
+
+        for problem in data::take_load_problems() {
+            state.notifications.push(Toast::error(problem));
+        }
 
         (
             state,
@@ -359,11 +366,11 @@ impl HawkTerminal {
                 }
             },
             Message::ExitRequested(windows) => {
-                self.save_state_to_disk(&windows);
+                let _ = self.save_state_to_disk(&windows); // logged
                 return iced::exit();
             }
             Message::RestartRequested(windows) => {
-                self.save_state_to_disk(&windows);
+                let _ = self.save_state_to_disk(&windows); // logged
                 return self.restart();
             }
             Message::GoBack => {
@@ -466,7 +473,7 @@ impl HawkTerminal {
                                     }
                                 }
                                 Err(err) => {
-                                    log::warn!("{err}",);
+                                    dashboard.report_unresolved(main_window.id, pane_id, &err);
                                     Task::none()
                                 }
                             }
@@ -753,6 +760,9 @@ impl HawkTerminal {
                     Some(dashboard::sidebar::Action::ErrorOccurred(err)) => {
                         self.notifications.push(Toast::error(err.to_string()));
                     }
+                    Some(dashboard::sidebar::Action::Notify(why)) => {
+                        self.notifications.push(Toast::warn(why));
+                    }
                     Some(dashboard::sidebar::Action::ToggleJournalWindow) => {
                         self.sidebar.journal.is_shown = false;
                         if let Some(id) = self.journal_window.take() {
@@ -904,8 +914,10 @@ impl HawkTerminal {
             }
             Message::StartDownloadUpdate => {
                 if let updater::UpdateStatus::Available(release) = &self.updater_status {
-                    let backup = updater::create_user_data_backup().ok();
-                    self.backup_path = backup;
+                    self.backup = updater::create_user_data_backup();
+                    if let Err(e) = &self.backup {
+                        log::error!("No user data backup before the update: {e}");
+                    }
                     self.cancel_download_flag
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                     let release_clone = release.clone();
@@ -978,7 +990,7 @@ impl HawkTerminal {
                         self.updater_status = updater::UpdateStatus::ReadyToInstall {
                             release,
                             installer_path: path,
-                            backup_path: self.backup_path.clone(),
+                            backup: self.backup.clone(),
                         };
                     }
                     Err(err) => {
@@ -994,6 +1006,26 @@ impl HawkTerminal {
                 return Task::none();
             }
             Message::InstallUpdateAndRestart(path) => {
+                let mut active_windows: Vec<window::Id> =
+                    self.active_dashboard().popout.keys().copied().collect();
+                active_windows.push(self.main_window.id);
+                return window::collect_window_specs(active_windows, move |windows| {
+                    Message::InstallUpdateWithWindows(path.clone(), windows)
+                });
+            }
+            Message::InstallUpdateWithWindows(path, windows) => {
+                // starting the installer ends this process without the usual save on exit
+                if let Err(e) = self.save_state_to_disk(&windows) {
+                    self.notifications.push(Toast::error(format!(
+                        "Оновлення не запущено: не вдалося зберегти розкладки ({e})"
+                    )));
+                    return Task::none();
+                }
+                if let Ok(backup) = &self.backup
+                    && let Err(e) = updater::refresh_user_data_backup(backup)
+                {
+                    log::error!("The backup before the update is not complete: {e}");
+                }
                 let expected_sha256 = match &self.updater_status {
                     updater::UpdateStatus::ReadyToInstall { release, .. } => {
                         release.sha256.clone().unwrap_or_default()
@@ -1768,7 +1800,12 @@ impl HawkTerminal {
         }
     }
 
-    fn save_state_to_disk(&mut self, windows: &HashMap<window::Id, WindowSpec>) {
+    /// Persists everything the session changed; the error, already logged, is that of the
+    /// layouts and settings.
+    fn save_state_to_disk(
+        &mut self,
+        windows: &HashMap<window::Id, WindowSpec>,
+    ) -> Result<(), String> {
         let main_window_id = self.main_window.id;
         for dashboard in self.layout_manager.iter_dashboards_mut() {
             dashboard.flush_all_footprint_caches(main_window_id);
@@ -1836,17 +1873,18 @@ impl HawkTerminal {
         // Persist market metadata cache to metadata-cache.json
         self.sidebar.persist_metadata_cache();
 
-        match serde_json::to_string(&state) {
-            Ok(layout_str) => {
-                let file_name = data::SAVED_STATE_PATH;
-                if let Err(e) = data::write_json_to_file(&layout_str, file_name) {
-                    log::error!("Failed to write layout state to file: {}", e);
-                } else {
-                    log::info!("Persisted state to {file_name}");
-                }
-            }
-            Err(e) => log::error!("Failed to serialize layout: {}", e),
+        let file_name = data::SAVED_STATE_PATH;
+        let saved = serde_json::to_string(&state)
+            .map_err(|e| format!("Failed to serialize layout: {e}"))
+            .and_then(|json| {
+                data::write_json_to_file(&json, file_name)
+                    .map_err(|e| format!("Failed to write layout state to file: {e}"))
+            });
+        match &saved {
+            Ok(()) => log::info!("Persisted state to {file_name}"),
+            Err(e) => log::error!("{e}"),
         }
+        saved
     }
 
     fn restart(&mut self) -> Task<Message> {
@@ -1901,31 +1939,31 @@ fn catch_up_offline_alerts_task() -> Task<Message> {
             let mut all_triggered = Vec::new();
 
             for (ticker, (start_time, _)) in unique_tickers {
-                let duration_ms = now.saturating_sub(start_time);
-                let timeframe = if duration_ms > 24 * 60 * 60 * 1000 {
-                    exchange::Timeframe::H1
-                } else {
-                    exchange::Timeframe::M1
-                };
-
-                let ticker_info = exchange::TickerInfo::new(ticker, 0.1, 0.001, None);
-                match exchange::adapter::fetch_klines(
-                    ticker_info,
-                    timeframe,
-                    Some((start_time, now)),
-                )
-                .await
+                // The finest tick keeps the prices of cheap coins intact.
+                let ticker_info = exchange::TickerInfo::new(ticker, 1e-8, 0.001, None);
+                let mut scanned_all = true;
+                for (timeframe, from, to) in
+                    data::chart::alert::offline_scan_ranges(start_time, now)
                 {
-                    Ok(klines) => {
-                        let triggered = data::AlertStore::check_offline_klines(&ticker, &klines);
-                        all_triggered.extend(triggered);
+                    match exchange::adapter::fetch_klines(ticker_info, timeframe, Some((from, to)))
+                        .await
+                    {
+                        Ok(klines) => {
+                            all_triggered.extend(data::AlertStore::check_offline_klines(
+                                &ticker, timeframe, &klines,
+                            ));
+                        }
+                        Err(e) => {
+                            scanned_all = false;
+                            log::warn!(
+                                "Failed to fetch offline klines for {}: {e:?}",
+                                ticker.display_symbol_and_type().0
+                            );
+                        }
                     }
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to fetch offline klines for {}: {e:?}",
-                            ticker.display_symbol_and_type().0
-                        );
-                    }
+                }
+                if scanned_all {
+                    data::AlertStore::mark_checked(&ticker, now);
                 }
             }
 

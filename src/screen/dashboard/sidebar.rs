@@ -1,4 +1,5 @@
 use super::journal::{self, Journal};
+use super::quant_monitor::{self, QuantMonitor};
 use super::tickers_table::{self, TickersTable};
 use crate::{
     TooltipPosition,
@@ -21,6 +22,7 @@ pub enum Message {
     SetSidebarPosition(sidebar::Position),
     TickersTable(super::tickers_table::Message),
     Journal(super::journal::Message),
+    QuantMonitor(quant_monitor::Message),
 }
 
 pub struct Sidebar {
@@ -29,6 +31,7 @@ pub struct Sidebar {
     pub journal: Journal,
     pub journal_mode: data::JournalMode,
     pub is_journal_window_open: bool,
+    pub quant_monitor: QuantMonitor,
 }
 
 pub enum Action {
@@ -38,6 +41,8 @@ pub enum Action {
     ),
     ErrorOccurred(data::InternalError),
     ToggleJournalWindow,
+    /// Something the user asked for cannot be done; the reason to show.
+    Notify(String),
 }
 
 impl Sidebar {
@@ -59,6 +64,7 @@ impl Sidebar {
                 journal: Journal::new(),
                 journal_mode: state.journal_mode,
                 is_journal_window_open: false,
+                quant_monitor: QuantMonitor::new(data::quant_monitor::Config::load()),
             },
             initial_fetch.map(Message::TickersTable),
         )
@@ -76,6 +82,7 @@ impl Sidebar {
                 let action = self.tickers_table.update(msg);
                 if self.tickers_table.is_shown {
                     self.journal.is_shown = false;
+                    self.quant_monitor.is_shown = false;
                 }
 
                 match action {
@@ -109,6 +116,7 @@ impl Sidebar {
                 if self.journal.is_shown {
                     if self.journal_mode == data::JournalMode::Basic {
                         self.tickers_table.is_shown = false;
+                        self.quant_monitor.is_shown = false;
                     } else {
                         self.journal.is_shown = false;
                     }
@@ -139,9 +147,32 @@ impl Sidebar {
 
                 return (task.map(Message::Journal), None);
             }
+            Message::QuantMonitor(msg) => {
+                let (task, action) = self.quant_monitor.update(msg);
+                if self.quant_monitor.is_shown {
+                    self.tickers_table.is_shown = false;
+                    self.journal.is_shown = false;
+                }
+                let action = action.map(|quant_monitor::Action::CoinSelected(symbol)| {
+                    self.binance_perpetual(&symbol).map_or_else(
+                        || {
+                            Action::Notify(format!(
+                                "{symbol} is not among Binance's perpetuals (or the list is still loading)"
+                            ))
+                        },
+                        |info| Action::TickerSelected(info, None),
+                    )
+                });
+                return (task.map(Message::QuantMonitor), action);
+            }
         }
 
         (Task::none(), None)
+    }
+
+    fn binance_perpetual(&self, symbol: &str) -> Option<exchange::TickerInfo> {
+        let ticker = exchange::Ticker::new(symbol, exchange::adapter::Exchange::BinanceLinear);
+        self.tickers_table.tickers_info.get(&ticker).copied()?
     }
 
     pub fn view(&self, audio_volume: Option<f32>) -> Element<'_, Message> {
@@ -156,6 +187,7 @@ impl Sidebar {
         let is_table_open = self.tickers_table.is_shown;
         let is_journal_open =
             self.journal_mode == data::JournalMode::Basic && self.journal.is_shown;
+        let is_monitor_open = self.quant_monitor.is_shown;
 
         let nav_buttons = self.nav_buttons(
             is_table_open,
@@ -176,11 +208,17 @@ impl Sidebar {
                 .view(size)
                 .map(Message::Journal))]
             .width(330)
+        } else if is_monitor_open {
+            column![responsive(move |size| self
+                .quant_monitor
+                .view(size)
+                .map(Message::QuantMonitor))]
+            .width(quant_monitor::PANEL_WIDTH)
         } else {
             column![]
         };
 
-        let has_panel_open = is_table_open || is_journal_open;
+        let has_panel_open = is_table_open || is_journal_open || is_monitor_open;
 
         match state.position {
             sidebar::Position::Left => row![nav_buttons, side_content],
@@ -191,7 +229,10 @@ impl Sidebar {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        self.tickers_table.subscription().map(Message::TickersTable)
+        Subscription::batch([
+            self.tickers_table.subscription().map(Message::TickersTable),
+            self.quant_monitor.subscription().map(Message::QuantMonitor),
+        ])
     }
 
     fn nav_buttons(
@@ -288,6 +329,19 @@ impl Sidebar {
             buttons = buttons.push(journal_button);
         }
 
+        if self.quant_monitor.is_configured() {
+            let is_active = self.quant_monitor.is_shown;
+            buttons = buttons.push(button_with_tooltip(
+                icon_text(Icon::ChartOutline, 14)
+                    .width(24)
+                    .align_x(Alignment::Center),
+                Message::QuantMonitor(quant_monitor::Message::Toggle),
+                Some("Hawk Quant: paper tests"),
+                tooltip_position,
+                move |theme, status| crate::style::button::transparent(theme, status, is_active),
+            ));
+        }
+
         #[cfg(feature = "volume-search")]
         if self.state.show_volume_search {
             let is_active = self.is_menu_active(sidebar::Menu::VolumeSearch);
@@ -337,6 +391,9 @@ impl Sidebar {
             return true;
         } else if self.journal.is_shown {
             self.journal.is_shown = false;
+            return true;
+        } else if self.quant_monitor.is_shown {
+            self.quant_monitor.is_shown = false;
             return true;
         }
 
@@ -405,6 +462,54 @@ mod tests {
             journal: Journal::new(),
             journal_mode: mode,
             is_journal_window_open: false,
+            quant_monitor: QuantMonitor::new(None),
+        }
+    }
+
+    fn monitor(message: quant_monitor::Message) -> Message {
+        Message::QuantMonitor(message)
+    }
+
+    #[test]
+    fn one_side_panel_is_open_at_a_time() {
+        let mut sidebar = make_test_sidebar(data::JournalMode::Basic);
+        let _ = sidebar.update(Message::Journal(super::journal::Message::ToggleJournal));
+        let _ = sidebar.update(monitor(quant_monitor::Message::Toggle));
+        assert!(sidebar.quant_monitor.is_shown && !sidebar.journal.is_shown);
+
+        let _ = sidebar.update(Message::Journal(super::journal::Message::ToggleJournal));
+        assert!(sidebar.journal.is_shown && !sidebar.quant_monitor.is_shown);
+
+        let _ = sidebar.update(monitor(quant_monitor::Message::Toggle));
+        assert!(sidebar.hide_tickers_table(), "Esc closes it");
+        assert!(!sidebar.quant_monitor.is_shown);
+    }
+
+    #[test]
+    fn a_coin_of_the_monitor_opens_its_binance_perpetual() {
+        use exchange::{Ticker, TickerInfo, adapter::Exchange};
+        let mut sidebar = make_test_sidebar(data::JournalMode::Basic);
+        let click = || monitor(quant_monitor::Message::CoinSelected("DOTUSDT".into()));
+
+        // the same name on another market is not the coin the paper test trades
+        for (exchange, found) in [
+            (Exchange::BybitLinear, false),
+            (Exchange::BinanceLinear, true),
+        ] {
+            let ticker = Ticker::new("DOTUSDT", exchange);
+            let info = TickerInfo::new(ticker, 0.001, 0.1, None);
+            sidebar
+                .tickers_table
+                .tickers_info
+                .insert(ticker, Some(info));
+            match sidebar.update(click()).1 {
+                Some(Action::TickerSelected(info, None)) => {
+                    assert!(found);
+                    assert_eq!(info.ticker, ticker);
+                }
+                Some(Action::Notify(why)) => assert!(!found && why.contains("DOTUSDT")),
+                _ => panic!("a click must open a chart or say why not"),
+            }
         }
     }
 

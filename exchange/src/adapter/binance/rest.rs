@@ -5,13 +5,15 @@ use super::{
     INVERSE_PERP_DOMAIN, LINEAR_PERP_DOMAIN, SPOT_DOMAIN, SPOT_LIMITER, calc_qty,
     exchange_from_market_type, get_contract_size, limiter_from_market_type,
 };
-use crate::adapter::AdapterError;
+use crate::adapter::{AdapterError, Exchange};
 use crate::limiter;
 use crate::trades::cache::{
     USE_BINARY_CACHE, decode_trades_binary, flush_intraday_trades_cache,
-    intraday_raw_trade_bin_path, raw_trade_subpath, save_intraday_trades_to_cache_buffered,
-    save_raw_trades_to_cache, slice_cached_trades,
+    intraday_raw_trade_bin_path, is_whole_day, raw_trade_subpath,
+    save_intraday_trades_to_cache_buffered, save_raw_trades_to_cache, slice_cached_trades,
+    trades_as_shown,
 };
+use crate::trades::{TRADES_PAGE_LIMIT, TradeBatch, trim_partial_millisecond};
 use crate::{
     FundingRate, Kline, MarketKind, OpenInterest, Price, SizeUnit, SpotKline, Ticker, TickerInfo,
     TickerStats, Timeframe, Trade,
@@ -569,7 +571,7 @@ pub(super) async fn fetch_trades_from_intraday_cache_or_rest(
     target_date: chrono::NaiveDate,
     data_path: &Path,
     day_end_fallback: u64,
-) -> Result<(Vec<Trade>, u64), AdapterError> {
+) -> Result<TradeBatch, AdapterError> {
     let cached = crate::trades::cache::load_intraday_trades_from_cache_async(
         data_path.to_path_buf(),
         ticker_info,
@@ -582,8 +584,10 @@ pub(super) async fn fetch_trades_from_intraday_cache_or_rest(
         let t_last = last_trade.time;
 
         if from_time < t_first {
-            let new_trades =
-                fetch_intraday_trades_raw(ticker_info, from_time, Some(t_first)).await?;
+            let AggTradesPage {
+                trades: new_trades,
+                has_more,
+            } = fetch_intraday_trades_raw(ticker_info, from_time, Some(t_first)).await?;
             if !new_trades.is_empty() {
                 let next_from = new_trades
                     .last()
@@ -595,23 +599,28 @@ pub(super) async fn fetch_trades_from_intraday_cache_or_rest(
                     target_date,
                     &new_trades,
                 );
-                if new_trades.len() < 1000 {
+                if !has_more {
                     let _ = flush_intraday_trades_cache(data_path, &ticker_info, target_date);
                 }
-                return Ok((new_trades, next_from));
+                return Ok(TradeBatch {
+                    trades: new_trades,
+                    next_from,
+                    has_more,
+                });
             } else {
                 let next_from = from_time
                     .saturating_add(crate::trades::cache::INTRADAY_MAX_GAP_MS)
                     .min(t_first);
                 if next_from < t_first {
-                    return Ok((Vec::new(), next_from));
+                    return Ok((Vec::new(), next_from).into());
                 }
                 return Ok(slice_cached_trades(
                     &cached,
                     0,
                     crate::trades::cache::INTRADAY_MAX_GAP_MS,
-                    1000,
-                ));
+                    TRADES_PAGE_LIMIT,
+                )
+                .into());
             }
         }
 
@@ -623,8 +632,10 @@ pub(super) async fn fetch_trades_from_intraday_cache_or_rest(
 
             if in_gap {
                 let target_end = cached[start_idx].time;
-                let new_trades =
-                    fetch_intraday_trades_raw(ticker_info, from_time, Some(target_end)).await?;
+                let AggTradesPage {
+                    trades: new_trades,
+                    has_more,
+                } = fetch_intraday_trades_raw(ticker_info, from_time, Some(target_end)).await?;
                 if !new_trades.is_empty() {
                     let next_from = new_trades
                         .last()
@@ -636,10 +647,14 @@ pub(super) async fn fetch_trades_from_intraday_cache_or_rest(
                         target_date,
                         &new_trades,
                     );
-                    if new_trades.len() < 1000 {
+                    if !has_more {
                         let _ = flush_intraday_trades_cache(data_path, &ticker_info, target_date);
                     }
-                    return Ok((new_trades, next_from));
+                    return Ok(TradeBatch {
+                        trades: new_trades,
+                        next_from,
+                        has_more,
+                    });
                 }
             }
 
@@ -647,16 +662,20 @@ pub(super) async fn fetch_trades_from_intraday_cache_or_rest(
                 &cached,
                 start_idx,
                 crate::trades::cache::INTRADAY_MAX_GAP_MS,
-                1000,
-            ));
+                TRADES_PAGE_LIMIT,
+            )
+            .into());
         }
     }
 
     if crate::trades::coordinator::COORDINATOR.is_tip_fresh(ticker_info.ticker, from_time) {
-        return Ok((Vec::new(), day_end_fallback));
+        return Ok((Vec::new(), day_end_fallback).into());
     }
 
-    let new_trades = fetch_intraday_trades(ticker_info, from_time).await?;
+    let AggTradesPage {
+        trades: new_trades,
+        has_more,
+    } = fetch_intraday_trades(ticker_info, from_time).await?;
     let next_from = new_trades
         .last()
         .map(|t| t.time.saturating_add(1))
@@ -664,7 +683,7 @@ pub(super) async fn fetch_trades_from_intraday_cache_or_rest(
 
     let now_ms = crate::clock::server_time_ms(Some(ticker_info.exchange()));
     let t = new_trades.last().map(|t| t.time).unwrap_or(from_time);
-    if new_trades.len() < 1000 && t >= now_ms.saturating_sub(120_000) {
+    if !has_more && t >= now_ms.saturating_sub(120_000) {
         crate::trades::coordinator::COORDINATOR.record_tip_poll(
             ticker_info.ticker,
             from_time,
@@ -679,18 +698,22 @@ pub(super) async fn fetch_trades_from_intraday_cache_or_rest(
             target_date,
             &new_trades,
         );
-        if new_trades.len() < 1000 {
+        if !has_more {
             let _ = flush_intraday_trades_cache(data_path, &ticker_info, target_date);
         }
     }
-    Ok((new_trades, next_from))
+    Ok(TradeBatch {
+        trades: new_trades,
+        next_from,
+        has_more,
+    })
 }
 
 pub async fn fetch_trades(
     ticker_info: TickerInfo,
     from_time: u64,
     data_path: PathBuf,
-) -> Result<(Vec<Trade>, u64), AdapterError> {
+) -> Result<TradeBatch, AdapterError> {
     let today_midnight = crate::clock::today_midnight_ms(Some(ticker_info.exchange()));
     let today_date = chrono::DateTime::from_timestamp_millis(today_midnight as i64)
         .map(|dt| dt.date_naive())
@@ -720,7 +743,7 @@ pub async fn fetch_trades(
     let max_days = crate::fetcher::trade_history_lookback_days() as i64;
     let cutoff_date = chrono::Utc::now().date_naive() - chrono::Duration::days(max_days);
     if from_date < cutoff_date {
-        return Ok((Vec::new(), next_day_start));
+        return Ok((Vec::new(), next_day_start).into());
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis() as u64;
@@ -734,23 +757,16 @@ pub async fn fetch_trades(
             from_date,
         )
         .await
-        && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
+        && is_whole_day(&cached, from_date)
     {
-        let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
-        let day_end = day_start + 86_400_000 - 1;
-        let is_full = !cached.is_empty()
-            && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
-            && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
-        if is_full {
-            let _ = crate::trades::cache::save_raw_trades_to_cache_async(
-                data_path.clone(),
-                ticker_info,
-                from_date,
-                cached.clone(),
-            )
-            .await;
-            return Ok((cached, next_day_start));
-        }
+        let _ = crate::trades::cache::save_raw_trades_to_cache_async(
+            data_path.clone(),
+            ticker_info,
+            from_date,
+            cached.clone(),
+        )
+        .await;
+        return Ok((cached, next_day_start).into());
     }
 
     static FAILED_VISION_DATES: std::sync::LazyLock<
@@ -765,7 +781,7 @@ pub async fn fetch_trades(
 
     if !already_failed_vision {
         match get_hist_trades(ticker_info, from_date, data_path.clone()).await {
-            Ok(trades) => return Ok((trades, next_day_start)),
+            Ok(trades) => return Ok((trades, next_day_start).into()),
             Err(e) => {
                 if let Ok(mut s) = FAILED_VISION_DATES.write() {
                     s.insert((symbol, from_date));
@@ -796,9 +812,17 @@ pub async fn fetch_trades(
     }
 }
 
+/// One page of `aggTrades`, ending on a whole millisecond.
+#[derive(Debug, Clone)]
+pub struct AggTradesPage {
+    pub trades: Vec<Trade>,
+    /// The page was full: the exchange has more trades after it.
+    pub has_more: bool,
+}
+
 type AggTradesSingleFlight = crate::trades::coordinator::SingleFlight<
     (Ticker, u64, Option<u64>),
-    Result<Vec<Trade>, AdapterError>,
+    Result<AggTradesPage, AdapterError>,
 >;
 
 static AGG_TRADES_SINGLE_FLIGHT: LazyLock<AggTradesSingleFlight> =
@@ -808,7 +832,7 @@ pub async fn fetch_intraday_trades_raw(
     ticker_info: TickerInfo,
     from: u64,
     to: Option<u64>,
-) -> Result<Vec<Trade>, AdapterError> {
+) -> Result<AggTradesPage, AdapterError> {
     let key = (ticker_info.ticker, from, to);
     AGG_TRADES_SINGLE_FLIGHT
         .execute(key, move || async move {
@@ -821,7 +845,7 @@ async fn fetch_intraday_trades_raw_inner(
     ticker_info: TickerInfo,
     from: u64,
     to: Option<u64>,
-) -> Result<Vec<Trade>, AdapterError> {
+) -> Result<AggTradesPage, AdapterError> {
     let ticker = ticker_info.ticker;
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
 
@@ -831,7 +855,8 @@ async fn fetch_intraday_trades_raw_inner(
         MarketKind::InversePerps => (INVERSE_PERP_DOMAIN.to_string() + "/dapi/v1/aggTrades", 20),
     };
 
-    let mut url = format!("{base_url}?symbol={symbol_str}&limit=1000&startTime={from}");
+    let mut url =
+        format!("{base_url}?symbol={symbol_str}&limit={TRADES_PAGE_LIMIT}&startTime={from}");
     if let Some(to_time) = to {
         let clamped_to = to_time.min(from.saturating_add(3_600_000 - 1));
         if clamped_to > from {
@@ -842,7 +867,7 @@ async fn fetch_intraday_trades_raw_inner(
     let limiter = limiter_from_market_type(market_type);
     let text = crate::limiter::http_request_with_limiter(&url, limiter, weight, None, None).await?;
 
-    let trades: Vec<Trade> = {
+    let mut trades: Vec<Trade> = {
         let de_trades: Vec<SonicTrade> = match sonic_rs::from_str(&text) {
             Ok(trades) => trades,
             Err(e) => {
@@ -869,50 +894,53 @@ async fn fetch_intraday_trades_raw_inner(
             }
         };
 
-        let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+        let unit = volume_size_unit();
 
         de_trades
             .into_iter()
-            .map(|de_trade| Trade {
-                time: de_trade.time,
-                is_sell: de_trade.is_sell,
-                price: Price::from_f32(de_trade.price).round_to_min_tick(ticker_info.min_ticksize),
-                qty: if size_in_quote_ccy {
-                    (de_trade.qty * de_trade.price).round()
-                } else {
-                    de_trade.qty
-                },
+            .map(|de_trade| {
+                let price =
+                    Price::from_f32(de_trade.price).round_to_min_tick(ticker_info.min_ticksize);
+                Trade {
+                    time: de_trade.time,
+                    is_sell: de_trade.is_sell,
+                    price,
+                    qty: ticker_info.shown_qty(de_trade.qty, price, unit),
+                }
             })
             .collect()
     };
 
-    Ok(trades)
+    let has_more = trim_partial_millisecond(&mut trades, TRADES_PAGE_LIMIT);
+    Ok(AggTradesPage { trades, has_more })
 }
 
 pub async fn fetch_intraday_trades(
     ticker_info: TickerInfo,
     from: u64,
-) -> Result<Vec<Trade>, AdapterError> {
+) -> Result<AggTradesPage, AdapterError> {
     fetch_intraday_trades_raw(ticker_info, from, None).await
 }
 
 pub(crate) fn parse_binance_csv_record(
     record: &csv::StringRecord,
     ticker_info: &TickerInfo,
-    size_in_quote_ccy: bool,
+    unit: SizeUnit,
 ) -> Option<Trade> {
     let time = record.get(5)?.parse::<u64>().ok()?;
-    let is_sell = record.get(6)?.parse::<bool>().ok()?;
+    // Spot archives have been in microseconds since 2025-01-01.
+    let time = if time > 100_000_000_000_000 {
+        time / 1000
+    } else {
+        time
+    };
+    // "true" in futures archives, "True" in spot ones
+    let is_sell = record.get(6)?.to_ascii_lowercase().parse::<bool>().ok()?;
     let price_f32 = str_f32_parse(record.get(1)?);
 
     let price = Price::from_f32(price_f32).round_to_min_tick(ticker_info.min_ticksize);
 
-    let qty_f32 = str_f32_parse(record.get(2)?);
-    let qty = if size_in_quote_ccy {
-        (qty_f32 * price_f32).round()
-    } else {
-        qty_f32
-    };
+    let qty = ticker_info.shown_qty(str_f32_parse(record.get(2)?), price, unit);
 
     Some(Trade {
         time,
@@ -961,6 +989,7 @@ pub async fn get_hist_trades(
             match std::fs::read(&lookup_bin) {
                 Ok(bytes) => match decode_trades_binary(&bytes) {
                     Ok(trades) => {
+                        let trades = trades_as_shown(&ticker_info, trades, volume_size_unit());
                         let is_full = date.and_hms_opt(0, 0, 0).is_some_and(|dt| {
                             let day_start = dt.and_utc().timestamp_millis() as u64;
                             let day_end = day_start + 86_400_000 - 1;
@@ -968,7 +997,9 @@ pub async fn get_hist_trades(
                             let last_t = trades.last().map(|t| t.time).unwrap_or(0);
                             let starts_near_open = first_t <= day_start + 600_000;
                             let reaches_day_end = last_t >= day_end.saturating_sub(600_000);
-                            !trades.is_empty() && (starts_near_open || reaches_day_end)
+                            !trades.is_empty()
+                                && last_t <= day_end
+                                && (starts_near_open || reaches_day_end)
                         });
 
                         if is_full {
@@ -1043,7 +1074,7 @@ pub async fn get_hist_trades(
         }
     };
 
-    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    let unit = volume_size_unit();
     tokio::task::spawn_blocking(move || -> Result<Vec<Trade>, AdapterError> {
         if let Some(body) = downloaded_zip_body {
             let temp_zip_path =
@@ -1078,9 +1109,9 @@ pub async fn get_hist_trades(
                         .from_reader(BufReader::new(csv_file));
 
                     trades.extend(csv_reader.records().filter_map(|record| {
-                        record.ok().and_then(|rec| {
-                            parse_binance_csv_record(&rec, &ticker_info, size_in_quote_ccy)
-                        })
+                        record
+                            .ok()
+                            .and_then(|rec| parse_binance_csv_record(&rec, &ticker_info, unit))
                     }));
                 }
                 trades
@@ -1260,16 +1291,27 @@ pub async fn fetch_spot_klines(
     Ok(spot_klines)
 }
 
-/// Get spot symbol from perpetual ticker (e.g., BTCUSDT perp -> BTCUSDT spot)
+/// Binance spot symbol of the market a ticker trades (BTCUSDT perp, BTCUSD_PERP,
+/// BTC-USDT-SWAP, BTC_USDT and Hyperliquid's BTC all map to BTCUSDT).
 pub fn perp_to_spot_symbol(ticker: &Ticker) -> Option<String> {
-    let (symbol, market) = ticker.to_full_symbol_and_type();
-
-    match market {
-        MarketKind::LinearPerps => Some(symbol),
-        MarketKind::InversePerps => {
-            // Inverse perps like BTCUSD_PERP -> BTCUSDT for spot
-            symbol.split('_').next().map(|s| format!("{}T", s))
-        }
-        MarketKind::Spot => Some(symbol),
+    let (symbol, _) = ticker.to_full_symbol_and_type();
+    if matches!(
+        ticker.exchange,
+        Exchange::BinanceSpot | Exchange::BinanceLinear
+    ) {
+        return Some(symbol);
     }
+
+    let pair = symbol
+        .trim_end_matches("-SWAP")
+        .trim_end_matches("_PERP")
+        .replace(['-', '_'], "")
+        .to_uppercase();
+    Some(if pair.ends_with("USDT") || pair.ends_with("USDC") {
+        pair
+    } else if pair.ends_with("USD") {
+        format!("{pair}T")
+    } else {
+        format!("{pair}USDT")
+    })
 }

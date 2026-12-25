@@ -218,6 +218,10 @@ impl<'de> Deserialize<'de> for Theme {
 }
 
 pub fn hex_to_color(hex: &str) -> Option<Color> {
+    // the digits are cut out by byte, which would split a letter such as a Cyrillic one
+    if !hex.is_ascii() {
+        return None;
+    }
     if hex.len() == 7 || hex.len() == 9 {
         let hash = &hex[0..1];
         let r = u8::from_str_radix(&hex[1..3], 16);
@@ -453,6 +457,16 @@ pub fn mix_color(foreground: Color, background: Color, foreground_weight: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_colors_with_letters_of_another_alphabet_are_refused() {
+        // byte lengths of 6 to 9, where cutting by byte would split a letter
+        for text in ["#0A0С1", "ффф1", "#1ф2ф", "0С0С", "фффф", "#ффф", "ффф#ф"]
+        {
+            assert!(super::hex_to_color(text).is_none(), "{text}");
+        }
+        assert!(super::hex_to_color("#0A0B1C").is_some());
+    }
 
     #[test]
     fn test_theme_deserialize_formats() {

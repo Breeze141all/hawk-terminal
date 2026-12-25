@@ -69,16 +69,16 @@ Hawk Terminal is a desktop crypto charting application built with Rust and the I
 
 ## Critical Invariants (DO NOT VIOLATE)
 
-1. **Trade cache currency**: `SizeUnit::Base = 0`. Tick caches (`.bin`, `.fst`), footprints and CVD are stored and computed in Base units (coin count). Never serialize `qty * price`; convert to Quote only at the presentation layer.
+1. **Trade cache currency**: `SizeUnit::Base = 0`. Tick caches (`.bin`, `.fst`), footprints and CVD are stored and computed in Base units (coin count). Never serialize `qty * price`; convert to Quote only at the presentation layer. The adapters give trades in the unit the user chose, so every trade size is made by `TickerInfo::shown_qty` (never rounded), and every cache file is read and written through `trades_as_shown` / `trades_to_store` in `exchange/src/trades/cache.rs`; footprint files are not used in quote mode. An aggregated footprint never writes the tick file of its ticker.
 2. **Installer isolation**: `installer.iss` must never write into `{userappdata}` (`saved-state.json`, `drawings.json`, `alerts.json`, ...). Initial state is created at runtime by `SavedState::default()` or migrated from the legacy folder.
-3. **Legacy migration**: keep `ensure_migration_from_legacy` in `data/src/lib.rs`. `data_path()` calls it: when `%APPDATA%\hawk-terminal` is missing or holds only empty stubs (<= 2 bytes), layouts, drawings, alerts, journal and cache are copied from `%APPDATA%\flowsurface`.
+3. **Legacy migration**: keep `ensure_migration_from_legacy` in `data/src/lib.rs`. `data_path()` calls it: when `%APPDATA%\hawk-terminal` is missing or its `saved-state.json` is missing or an empty stub (<= 2 bytes), layouts, drawings, alerts, journal and cache are copied from `%APPDATA%\flowsurface` over missing files and stubs, the state last. With a real `saved-state.json` the folder is in use and nothing is copied: a 2-byte list there is one the user emptied.
 4. **Heatmap renderer**: the CPU Canvas heatmap is the default; the experimental WGPU `ShaderHeatmap` stays hidden and is compiled only with the `shader-heatmap` cargo feature (off by default; `--all-features` in CI still builds it). Without the feature, saved or requested `ShaderHeatmap` panes open as the canvas heatmap.
 5. **Updater trust**: `updater::download_installer_file` must keep refusing releases without a valid `sha256`, URLs outside the project's GitHub release/site paths, and checksum mismatches. `release.yaml` must keep writing `sha256` into `version.json`. Installers and archives are published only as GitHub Release assets; never commit binaries to the site (`direct_site_url` stays `null`).
 6. **Secrets**: exchange API keys/secrets for trade import live in memory only. Never persist or log them; `ImportCredentials` has a redacting `Debug` impl, keep it.
 
 ## Conventions
 
-- Persist JSON through `data::write_json_to_file` (atomic, fsynced). Load lists through `load_json_list`: unparsable files are moved to `*_corrupt_<ts>` rather than silently replaced by defaults.
+- Persist JSON through `data::write_json_to_file` (atomic, fsynced). Load lists through `load_json_list`: unparsable files are moved to `*_corrupt_<ts>` rather than silently replaced by defaults, and a file that could not be read is moved aside by the next save instead of being overwritten (`mark_unread`). Problems reach the user through `data::take_load_problems`.
 - Do not `unwrap()` on data from the network or disk; return `AdapterError::ParseError` (the stream loops ignore `Err`).
 - Tests must not depend on the current date or hardcode "today"; test production functions, not copies of their logic.
 - A test that reaches a live exchange gets `#[ignore = "network: ..."]`. CI (`test.yml`, and the `test` job that gates every build in `release.yaml`) runs `cargo test --workspace --locked` without them.

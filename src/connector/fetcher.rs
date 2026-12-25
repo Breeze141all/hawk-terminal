@@ -78,6 +78,41 @@ pub enum FetchUpdate {
     },
 }
 
+/// What one answered page says about the requested range.
+#[derive(Debug, PartialEq, Eq)]
+struct PageOutcome {
+    /// The source was read up to here.
+    covered_until: u64,
+    /// Nothing more to ask for.
+    is_last: bool,
+}
+
+/// `last_received` is the newest trade of the page, `next_from` where the adapter wants to
+/// continue.
+fn page_outcome(
+    cursor: u64,
+    to_time: u64,
+    now_ms: u64,
+    last_received: Option<u64>,
+    next_from: u64,
+) -> PageOutcome {
+    let tip = now_ms.saturating_sub(120_000);
+    let reached_tip = last_received.is_none() && (cursor >= tip || next_from >= tip);
+    let passed_range = last_received.is_some_and(|t| t >= to_time) || next_from >= to_time;
+
+    if reached_tip || passed_range {
+        PageOutcome {
+            covered_until: to_time.min(now_ms),
+            is_last: true,
+        }
+    } else {
+        PageOutcome {
+            covered_until: next_from,
+            is_last: next_from <= cursor,
+        }
+    }
+}
+
 /// Fetch trades from the configured source using a single forward-paging
 /// loop (oldest → newest).
 ///
@@ -85,7 +120,9 @@ pub enum FetchUpdate {
 /// Arrow IPC endpoint (`GET /trades.arrow`) in batches up to `ARROW_LIMIT`.
 /// When `server` is `None`, falls back to direct exchange adapters.
 ///
-/// Returns `Ok(u64)` containing the latest trade timestamp seen.
+/// Returns the time up to which the source was read. Everything before it that did not
+/// arrive does not exist, so a candle whose last trade came long before its close still counts
+/// as complete. Without a single trade nothing is claimed: the source may lack this history.
 pub fn fetch_trades_paged(
     server: Option<ServerClient>,
     ticker_info: TickerInfo,
@@ -95,7 +132,8 @@ pub fn fetch_trades_paged(
 ) -> impl Straw<u64, Vec<Trade>, AdapterError> {
     sipper(async move |mut progress| {
         let mut cursor = from_time;
-        let mut actual_last_trade_t = from_time;
+        let mut covered_until = from_time;
+        let mut received_any = false;
 
         if server.is_none() && exchange::clock::is_sync_needed(ticker_info.exchange(), 60_000) {
             let _ = exchange::clock::ping_server_time(ticker_info.exchange()).await;
@@ -111,7 +149,9 @@ pub fn fetch_trades_paged(
 
                 let is_empty = parsed.raw_row_count == 0;
                 if !is_empty && let Some(last_ts) = parsed.last_ts {
-                    actual_last_trade_t = actual_last_trade_t.max(last_ts);
+                    // The server may run behind the market: only claim what it returned.
+                    received_any = true;
+                    covered_until = covered_until.max(last_ts);
                     cursor = last_ts.saturating_add(1);
                 }
                 if !parsed.trades.is_empty() {
@@ -131,23 +171,18 @@ pub fn fetch_trades_paged(
 
                 let batch_len = batch.len();
                 let now_ms = exchange::clock::server_time_ms(Some(ticker_info.exchange()));
-                let is_at_market_tip = cursor >= now_ms.saturating_sub(120_000)
-                    || next_trade_t >= now_ms.saturating_sub(120_000);
-                if batch_len == 0 && is_at_market_tip {
-                    break;
-                }
+                let last_received = batch.iter().map(|t| t.time).max();
+                let outcome = page_outcome(cursor, to_time, now_ms, last_received, next_trade_t);
+                covered_until = covered_until.max(outcome.covered_until);
 
-                let had_trades_beyond_to_time = batch.iter().any(|t| t.time >= to_time);
                 batch.retain(|t| t.time < to_time);
 
-                if let Some(last_trade) = batch.last() {
-                    actual_last_trade_t = actual_last_trade_t.max(last_trade.time);
-                }
                 if !batch.is_empty() {
+                    received_any = true;
                     progress.send(batch).await;
                 }
 
-                if had_trades_beyond_to_time || next_trade_t >= to_time || next_trade_t <= cursor {
+                if outcome.is_last {
                     break;
                 }
 
@@ -181,7 +216,11 @@ pub fn fetch_trades_paged(
             }
         }
 
-        Ok(actual_last_trade_t)
+        Ok(if received_any {
+            covered_until
+        } else {
+            from_time
+        })
     })
 }
 
@@ -205,5 +244,46 @@ mod tests {
 
         // Reset to Off
         set_trade_fetch_mode(TradeFetchMode::Off);
+    }
+
+    #[test]
+    fn test_quiet_candle_is_covered_to_its_end() {
+        let (from, to, now) = (600_000, 660_000, 10_000_000);
+        // The minute's last trade came 25 s before its close, the next one minutes later.
+        assert_eq!(
+            page_outcome(from, to, now, Some(900_000), 900_001),
+            PageOutcome {
+                covered_until: to,
+                is_last: true
+            }
+        );
+        // A page that ends inside the range is read up to where the next one starts.
+        assert_eq!(
+            page_outcome(from, to, now, Some(635_000), 635_001),
+            PageOutcome {
+                covered_until: 635_001,
+                is_last: false
+            }
+        );
+    }
+
+    #[test]
+    fn test_market_tip_covers_only_the_past() {
+        let now = 10_000_000;
+        assert_eq!(
+            page_outcome(now - 5_000, now + 55_000, now, None, now + 55_000),
+            PageOutcome {
+                covered_until: now,
+                is_last: true
+            }
+        );
+        // A source that does not advance ends the download without claiming anything.
+        assert_eq!(
+            page_outcome(1_000, 5_000, now, Some(1_000), 1_000),
+            PageOutcome {
+                covered_until: 1_000,
+                is_last: true
+            }
+        );
     }
 }

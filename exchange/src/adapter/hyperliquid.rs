@@ -27,7 +27,7 @@ use std::{
 use tokio::sync::Mutex;
 
 use crate::trades::cache::{
-    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, load_intraday_trades_from_cache_async,
+    INTRADAY_MAX_GAP_MS, USE_BINARY_CACHE, is_whole_day, load_intraday_trades_from_cache_async,
     load_raw_trades_from_cache_async, save_intraday_trades_to_cache_async,
     save_raw_trades_to_cache_async, slice_cached_trades,
 };
@@ -861,11 +861,7 @@ async fn handle_depth_and_trades_payload<S>(
                 for hl_trade in trades {
                     let price =
                         Price::from_f32(hl_trade.px).round_to_min_tick(ticker_info.min_ticksize);
-                    let qty = if size_in_quote_ccy {
-                        (hl_trade.sz * hl_trade.px).round()
-                    } else {
-                        hl_trade.sz
-                    };
+                    let qty = ticker_info.shown_qty(hl_trade.sz, price, volume_size_unit());
                     let trade = Trade {
                         time: hl_trade.time,
                         is_sell: hl_trade.side == "A",
@@ -1374,7 +1370,7 @@ pub async fn fetch_intraday_trades(
     )
     .await?;
 
-    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    let unit = volume_size_unit();
 
     let mut trades: Vec<Trade> = raw_trades
         .into_iter()
@@ -1383,12 +1379,9 @@ pub async fn fetch_intraday_trades(
                 return None;
             }
             let price_f32 = item.px.parse::<f32>().ok()?;
-            let mut qty = item.sz.parse::<f32>().ok()?;
-            if size_in_quote_ccy {
-                qty = (qty * price_f32).round();
-            }
             let is_sell = item.side == "A";
             let price = Price::from_f32(price_f32).round_to_min_tick(ticker_info.min_ticksize);
+            let qty = ticker_info.shown_qty(item.sz.parse::<f32>().ok()?, price, unit);
 
             Some(Trade {
                 time: item.time,
@@ -1400,7 +1393,6 @@ pub async fn fetch_intraday_trades(
         .collect();
 
     trades.sort_by_key(|t| t.time);
-    trades.dedup_by(|a, b| a.time == b.time && a.price == b.price && a.qty == b.qty);
     Ok(trades)
 }
 
@@ -1552,23 +1544,16 @@ pub async fn fetch_trades(
     if is_recent
         && let Some(cached) =
             load_intraday_trades_from_cache_async(data_path.clone(), ticker_info, from_date).await
-        && let Some(day_start_dt) = from_date.and_hms_opt(0, 0, 0)
+        && is_whole_day(&cached, from_date)
     {
-        let day_start = day_start_dt.and_utc().timestamp_millis() as u64;
-        let day_end = day_start + 86_400_000 - 1;
-        let is_full = !cached.is_empty()
-            && cached.first().map(|t| t.time).unwrap_or(0) <= day_start + 600_000
-            && cached.last().map(|t| t.time).unwrap_or(0) >= day_end - 600_000;
-        if is_full {
-            let _ = save_raw_trades_to_cache_async(
-                data_path.clone(),
-                ticker_info,
-                from_date,
-                cached.clone(),
-            )
-            .await;
-            return Ok((cached, next_day_start));
-        }
+        let _ = save_raw_trades_to_cache_async(
+            data_path.clone(),
+            ticker_info,
+            from_date,
+            cached.clone(),
+        )
+        .await;
+        return Ok((cached, next_day_start));
     }
 
     // For Hyperliquid, try binary cache, fallback to recentTrades within 48h

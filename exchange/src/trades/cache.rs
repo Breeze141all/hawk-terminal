@@ -1,6 +1,7 @@
 use crate::adapter::{AdapterError, Exchange};
 use crate::util::Price;
-use crate::{TickerInfo, Trade};
+use crate::{SizeUnit, TickerInfo, Trade, volume_size_unit};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub const USE_BINARY_CACHE: bool = true;
@@ -58,6 +59,39 @@ pub fn slice_cached_trades(
     let trades = cached[start_idx..chunk_end].to_vec();
     let next_from = boundary_time.saturating_add(1);
     (trades, next_from)
+}
+
+/// Trades read from a cache file, in the unit sizes are shown in.
+///
+/// Files hold coins (contracts for inverse markets) whatever that unit is, and do not say so
+/// themselves: whoever reads or writes one goes through here or `trades_to_store`.
+pub fn trades_as_shown(
+    ticker_info: &TickerInfo,
+    mut stored: Vec<Trade>,
+    unit: SizeUnit,
+) -> Vec<Trade> {
+    if unit != SizeUnit::Base {
+        for trade in &mut stored {
+            trade.qty = ticker_info.shown_qty(trade.qty, trade.price, unit);
+        }
+    }
+    stored
+}
+
+/// The trades as a cache file holds them; see `trades_as_shown`.
+fn trades_to_store<'a>(
+    ticker_info: &TickerInfo,
+    shown: &'a [Trade],
+    unit: SizeUnit,
+) -> Cow<'a, [Trade]> {
+    if unit == SizeUnit::Base {
+        return Cow::Borrowed(shown);
+    }
+    let as_stored = |trade: &Trade| Trade {
+        qty: ticker_info.stored_qty(trade.qty, trade.price, unit),
+        ..*trade
+    };
+    Cow::Owned(shown.iter().map(as_stored).collect())
 }
 
 pub fn encode_trades_binary(trades: &[Trade]) -> Vec<u8> {
@@ -210,7 +244,7 @@ pub fn load_intraday_trades_from_cache(
         && let Ok(bytes) = std::fs::read(&bin_path)
         && let Ok(trades) = decode_trades_binary(&bytes)
     {
-        Some(trades)
+        Some(trades_as_shown(ticker_info, trades, volume_size_unit()))
     } else {
         None
     };
@@ -233,31 +267,46 @@ static INTRADAY_BUFFER: LazyLock<Mutex<FxHashMap<IntradayKey, Vec<Trade>>>> =
 
 const INTRADAY_FLUSH_THRESHOLD: usize = 20_000;
 
+/// Trade size to six significant digits, as an ordered `(magnitude, digits)` key.
+///
+/// The same trade can arrive as slightly different `f32` values, because the server and the
+/// exchange paths convert contracts to coins at different precision.
+fn qty_key(qty: f32) -> (i32, i64) {
+    let qty = f64::from(qty);
+    if !qty.is_finite() || qty <= 0.0 {
+        return (i32::MIN, 0);
+    }
+    let magnitude = qty.log10().floor() as i32;
+    let digits = (qty * 10f64.powi(5 - magnitude)).round() as i64;
+    if digits >= 1_000_000 {
+        (magnitude + 1, 100_000)
+    } else {
+        (magnitude, digits)
+    }
+}
+
+/// Merges two overlapping downloads of the same tape and returns `(merged, added)`, where
+/// `added` holds the trades that were not in `existing`.
+///
+/// Trades have no id here, so a trade present in both inputs is matched by time, price, side
+/// and size. Equal trades *within* one input are separate fills (one market order often fills
+/// against several equal limit orders in the same millisecond) and are all kept: the result
+/// holds each distinct trade as many times as the input that has it most often.
 pub fn merge_intraday_trades_with_diff(
     existing: &[Trade],
     new_trades: &[Trade],
 ) -> (Vec<Trade>, Vec<Trade>) {
-    let qty_units = |q: f32| -> i64 { (q * 100_000.0).round() as i64 };
-
     let trade_cmp = |a: &Trade, b: &Trade| {
         a.time
             .cmp(&b.time)
             .then_with(|| a.price.cmp(&b.price))
             .then_with(|| a.is_sell.cmp(&b.is_sell))
-            .then_with(|| qty_units(a.qty).cmp(&qty_units(b.qty)))
-    };
-
-    let trade_eq = |a: &mut Trade, b: &mut Trade| {
-        a.time == b.time
-            && a.price == b.price
-            && a.is_sell == b.is_sell
-            && qty_units(a.qty) == qty_units(b.qty)
+            .then_with(|| qty_key(a.qty).cmp(&qty_key(b.qty)))
     };
 
     if existing.is_empty() {
         let mut res = new_trades.to_vec();
         res.sort_by(trade_cmp);
-        res.dedup_by(trade_eq);
         let diff = res.clone();
         return (res, diff);
     }
@@ -270,13 +319,11 @@ pub fn merge_intraday_trades_with_diff(
     } else {
         let mut s = existing.to_vec();
         s.sort_by(trade_cmp);
-        s.dedup_by(trade_eq);
         std::borrow::Cow::Owned(s)
     };
 
     let mut sorted_new = new_trades.to_vec();
     sorted_new.sort_by(trade_cmp);
-    sorted_new.dedup_by(trade_eq);
 
     let last_existing = &sorted_existing[sorted_existing.len() - 1];
     let first_new = &sorted_new[0];
@@ -370,6 +417,7 @@ fn persist_atomic(target: &Path, bytes: &[u8]) -> Result<(), AdapterError> {
     }
 }
 
+/// `trades_to_persist` come from `trades_to_store`.
 fn write_intraday_trades_to_disk(
     base_data_path: &Path,
     ticker_info: &TickerInfo,
@@ -406,8 +454,10 @@ fn write_intraday_trades_to_disk_blocking(
     base_data_path: PathBuf,
     ticker_info: TickerInfo,
     date: chrono::NaiveDate,
-    trades_to_persist: Vec<Trade>,
+    shown: Vec<Trade>,
 ) {
+    // here and not in the task: the unit may change before it runs
+    let trades_to_persist = trades_to_store(&ticker_info, &shown, volume_size_unit()).into_owned();
     if tokio::runtime::Handle::try_current().is_ok() {
         tokio::task::spawn_blocking(move || {
             let _ = write_intraday_trades_to_disk(
@@ -488,7 +538,115 @@ pub fn save_intraday_trades_to_cache(
     date: chrono::NaiveDate,
     trades: &[Trade],
 ) -> Result<(), AdapterError> {
-    write_intraday_trades_to_disk(base_data_path, ticker_info, date, trades)
+    let trades = trades_to_store(ticker_info, trades, volume_size_unit());
+    write_intraday_trades_to_disk(base_data_path, ticker_info, date, &trades)
+}
+
+/// First and last millisecond of a UTC day.
+fn utc_day_bounds(date: chrono::NaiveDate) -> Option<(u64, u64)> {
+    let start = date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis();
+    let start = u64::try_from(start).ok()?;
+    Some((start, start + 86_400_000 - 1))
+}
+
+/// Whether trades recorded piece by piece are a whole UTC day, so they can stand in for the
+/// exchange's archive: they reach both ends of the day and never pause.
+///
+/// A quiet market does pause, and is downloaded instead.
+pub fn is_whole_day(trades: &[Trade], date: chrono::NaiveDate) -> bool {
+    const EDGE_MS: u64 = 600_000;
+
+    let (Some(first), Some(last), Some((day_start, day_end))) =
+        (trades.first(), trades.last(), utc_day_bounds(date))
+    else {
+        return false;
+    };
+    first.time <= day_start + EDGE_MS
+        && last.time + EDGE_MS >= day_end
+        && find_gap_index(trades, 0, INTRADAY_MAX_GAP_MS).is_none()
+}
+
+/// Where one downloaded OKX archive file is kept.
+///
+/// OKX cuts its daily archives at midnight UTC+8: the file of a date holds the trades from
+/// 16:00 UTC of the previous day to 16:00 UTC, so a UTC day needs two of them.
+pub fn okx_archive_bin_path(
+    base_data_path: &Path,
+    ticker_info: &TickerInfo,
+    date: chrono::NaiveDate,
+) -> PathBuf {
+    let (symbol, _) = ticker_info.ticker.to_full_symbol_and_type();
+    let file_name = format!(
+        "{}-archive-{}.bin",
+        symbol.to_uppercase(),
+        date.format("%Y-%m-%d")
+    );
+    base_data_path
+        .join(raw_trade_subpath(ticker_info))
+        .join(file_name)
+}
+
+fn read_trades_file(path: &Path, ticker_info: &TickerInfo) -> Option<Vec<Trade>> {
+    let bytes = std::fs::read(path).ok()?;
+    let trades = decode_trades_binary(&bytes).ok()?;
+    Some(trades_as_shown(ticker_info, trades, volume_size_unit()))
+}
+
+/// Loads a cached OKX archive file. Files saved before archives had their own name are
+/// recognized by trades that belong to the previous UTC day.
+pub fn load_okx_archive(
+    base_data_path: &Path,
+    ticker_info: &TickerInfo,
+    date: chrono::NaiveDate,
+) -> Option<Vec<Trade>> {
+    let archive = okx_archive_bin_path(base_data_path, ticker_info, date);
+    if let Some(trades) = read_trades_file(&archive, ticker_info) {
+        return Some(trades);
+    }
+    let (day_start, _) = utc_day_bounds(date)?;
+    let day = raw_trade_bin_path(base_data_path, ticker_info, date);
+    read_trades_file(&day, ticker_info)
+        .filter(|trades| trades.first().is_some_and(|t| t.time < day_start))
+}
+
+/// The trades of a UTC day out of the two archive files that share it.
+pub fn join_okx_archives(
+    date: chrono::NaiveDate,
+    mut archive: Vec<Trade>,
+    next_archive: &[Trade],
+) -> Vec<Trade> {
+    let Some((day_start, day_end)) = utc_day_bounds(date) else {
+        return Vec::new();
+    };
+    let is_of_day = |t: &Trade| (day_start..=day_end).contains(&t.time);
+    archive.retain(is_of_day);
+    archive.extend(next_archive.iter().filter(|t| is_of_day(t)));
+    archive.sort_by_key(|t| t.time);
+    archive
+}
+
+fn load_okx_utc_day(
+    base_data_path: &Path,
+    ticker_info: &TickerInfo,
+    date: chrono::NaiveDate,
+) -> Option<Vec<Trade>> {
+    let (day_start, day_end) = utc_day_bounds(date)?;
+
+    // A whole UTC day, recorded live
+    let day = raw_trade_bin_path(base_data_path, ticker_info, date);
+    let recorded = read_trades_file(&day, ticker_info).filter(|trades| {
+        trades.first().is_some_and(|t| t.time >= day_start)
+            && trades
+                .last()
+                .is_some_and(|t| t.time <= day_end && t.time + 600_000 >= day_end)
+    });
+    if recorded.is_some() {
+        return recorded;
+    }
+
+    let next_archive = load_okx_archive(base_data_path, ticker_info, date.succ_opt()?)?;
+    let archive = load_okx_archive(base_data_path, ticker_info, date)?;
+    Some(join_okx_archives(date, archive, &next_archive)).filter(|trades| !trades.is_empty())
 }
 
 pub fn load_raw_trades_from_cache(
@@ -496,6 +654,13 @@ pub fn load_raw_trades_from_cache(
     ticker_info: &TickerInfo,
     date: chrono::NaiveDate,
 ) -> Option<Vec<Trade>> {
+    if matches!(
+        ticker_info.exchange(),
+        Exchange::OkexSpot | Exchange::OkexLinear | Exchange::OkexInverse
+    ) {
+        return load_okx_utc_day(base_data_path, ticker_info, date);
+    }
+
     let bin_path = raw_trade_bin_path(base_data_path, ticker_info, date);
     if bin_path.exists()
         && let Ok(bytes) = std::fs::read(&bin_path)
@@ -508,7 +673,9 @@ pub fn load_raw_trades_from_cache(
         let last_t = trades.last().map(|t| t.time).unwrap_or(0);
         let starts_near_open = first_t <= day_start + 600_000;
         let reaches_day_end = last_t >= day_end.saturating_sub(600_000);
-        let is_valid_archive = !trades.is_empty() && (starts_near_open || reaches_day_end);
+        // Times past the day's end come from an archive read in the wrong time unit.
+        let is_valid_archive =
+            !trades.is_empty() && last_t <= day_end && (starts_near_open || reaches_day_end);
 
         if is_valid_archive {
             if !starts_near_open {
@@ -519,7 +686,7 @@ pub fn load_raw_trades_from_cache(
                     first_t.saturating_sub(day_start)
                 );
             }
-            return Some(trades);
+            return Some(trades_as_shown(ticker_info, trades, volume_size_unit()));
         } else {
             log::warn!(
                 "Cached binary archive {:?} is incomplete ({} trades, spans {} to {}, day is {} to {}), removing",
@@ -536,6 +703,15 @@ pub fn load_raw_trades_from_cache(
     None
 }
 
+pub fn save_trades_to_file(
+    path: &Path,
+    ticker_info: &TickerInfo,
+    trades: &[Trade],
+) -> Result<(), AdapterError> {
+    let trades = trades_to_store(ticker_info, trades, volume_size_unit());
+    persist_atomic(path, &encode_trades_binary(&trades))
+}
+
 pub fn save_raw_trades_to_cache(
     base_data_path: &Path,
     ticker_info: &TickerInfo,
@@ -546,8 +722,7 @@ pub fn save_raw_trades_to_cache(
         return Ok(());
     }
     let base_bin_path = raw_trade_bin_path(base_data_path, ticker_info, date);
-    let compressed = encode_trades_binary(trades);
-    persist_atomic(&base_bin_path, &compressed)?;
+    save_trades_to_file(&base_bin_path, ticker_info, trades)?;
     log::info!(
         "Saved {} trades to binary cache {:?}",
         trades.len(),
@@ -921,5 +1096,147 @@ mod tests {
     fn test_decode_trades_binary_rejects_truncated_input() {
         assert!(decode_trades_binary(&[]).is_err());
         assert!(decode_trades_binary(&[1, 2, 3]).is_err());
+    }
+
+    fn fill(time: u64, price: f32, qty: f32) -> Trade {
+        Trade {
+            time,
+            price: Price::from_f32(price),
+            qty,
+            is_sell: false,
+        }
+    }
+
+    #[test]
+    fn test_merge_keeps_equal_fills_of_one_order() {
+        // One market order filled against three equal limit orders in the same millisecond.
+        let page = [
+            fill(1, 100.0, 0.5),
+            fill(1, 100.0, 0.5),
+            fill(1, 100.0, 0.5),
+        ];
+        let (merged, added) = merge_intraday_trades_with_diff(&[], &page);
+        assert_eq!((merged.len(), added.len()), (3, 3));
+
+        // Downloading the same page again adds nothing.
+        let (again, added) = merge_intraday_trades_with_diff(&merged, &page);
+        assert_eq!((again.len(), added.len()), (3, 0));
+
+        // The live stream caught one of the fills, the download brings the other two.
+        let (merged, added) =
+            merge_intraday_trades_with_diff(&[fill(1, 100.0, 0.5), fill(2, 101.0, 1.0)], &page);
+        assert_eq!((merged.len(), added.len()), (4, 2));
+    }
+
+    #[test]
+    fn test_merge_matches_sizes_that_differ_only_by_rounding() {
+        for qty in [0.000_000_12_f32, 0.009_99, 1.0, 123.456, 99_999.97] {
+            let nudged = f32::from_bits(qty.to_bits() + 1);
+            let merged = merge_intraday_trades(&[fill(1, 100.0, qty)], &[fill(1, 100.0, nudged)]);
+            assert_eq!(merged.len(), 1, "qty {qty}");
+        }
+        let tiny =
+            merge_intraday_trades(&[fill(1, 100.0, 0.000_001)], &[fill(1, 100.0, 0.000_002)]);
+        assert_eq!(tiny.len(), 2);
+    }
+
+    #[test]
+    fn test_okx_utc_day_is_joined_from_two_archives() {
+        const HOUR: u64 = 3_600_000;
+        let base = tempfile::tempdir().unwrap();
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTC-USDT-SWAP", Exchange::OkexLinear),
+            0.1,
+            1.0,
+            Some(0.01),
+        );
+        let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 5, d).unwrap();
+        // The archive of a date: 16:00 UTC of the previous day .. 16:00 UTC, one trade an hour.
+        let archive = |d: u32| -> Vec<Trade> {
+            let (start, _) = utc_day_bounds(day(d)).unwrap();
+            (0..24)
+                .map(|h| fill(start - 8 * HOUR + h * HOUR, 100.0, 1.0))
+                .collect()
+        };
+        let load = || load_raw_trades_from_cache(base.path(), &ticker_info, day(21));
+
+        // As cached by earlier versions, under the name of the date.
+        save_raw_trades_to_cache(base.path(), &ticker_info, day(21), &archive(21)).unwrap();
+        assert!(load().is_none(), "16:00..24:00 UTC is still missing");
+
+        let next = okx_archive_bin_path(base.path(), &ticker_info, day(22));
+        save_trades_to_file(&next, &ticker_info, &archive(22)).unwrap();
+        let (start, _) = utc_day_bounds(day(21)).unwrap();
+        let times: Vec<u64> = load().unwrap().iter().map(|t| t.time).collect();
+        assert_eq!(times, (0..24).map(|h| start + h * HOUR).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_archive_cached_with_microseconds_is_dropped() {
+        let base = tempfile::tempdir().unwrap();
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceSpot),
+            0.01,
+            0.00001,
+            None,
+        );
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 5, 21).unwrap();
+        let (start, end) = utc_day_bounds(date).unwrap();
+        let broken = [fill(start * 1000, 1.0, 1.0), fill(end * 1000, 1.0, 1.0)];
+        save_raw_trades_to_cache(base.path(), &ticker_info, date, &broken).unwrap();
+
+        assert!(load_raw_trades_from_cache(base.path(), &ticker_info, date).is_none());
+        assert!(!raw_trade_bin_path(base.path(), &ticker_info, date).exists());
+    }
+
+    #[test]
+    fn test_recorded_day_with_a_pause_is_not_whole() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 28).unwrap();
+        let (start, _) = utc_day_bounds(date).unwrap();
+        // A trade every 50 seconds
+        let mut trades: Vec<Trade> = (0..1_728)
+            .map(|i| fill(start + i * 50_000, 100.0, 1.0))
+            .collect();
+        assert!(is_whole_day(&trades, date));
+        assert!(!is_whole_day(&trades[..1_000], date));
+
+        // The terminal was closed for half an hour.
+        trades.drain(800..836);
+        assert!(!is_whole_day(&trades, date));
+        assert!(!is_whole_day(&[], date));
+    }
+
+    #[test]
+    fn files_hold_coins_whatever_unit_is_shown() {
+        use crate::adapter::Exchange::{BinanceLinear, BybitInverse, OkexInverse};
+        let info = |symbol: &str, exchange, contract| {
+            TickerInfo::new(crate::Ticker::new(symbol, exchange), 0.01, 0.001, contract)
+        };
+        let btc = info("BTCUSDT", BinanceLinear, None);
+        let price = 87_123.45;
+        for coins in [0.001_f32, 0.5, 12.345, 0.012_345, 1234.5, 98_765.4, 0.00001] {
+            let read = fill(1, price, coins);
+            let shown = trades_as_shown(&btc, vec![read], SizeUnit::Quote);
+            let usd = f64::from(coins) * f64::from(read.price.to_f32());
+            assert!(
+                (f64::from(shown[0].qty) / usd - 1.0).abs() < 1e-6,
+                "{coins}"
+            );
+            // bit for bit, or the same trade read from the exchange in base mode counts twice
+            assert_eq!(*trades_to_store(&btc, &shown, SizeUnit::Quote), [read]);
+        }
+        let read = fill(1, price, 0.5);
+        assert_eq!(*trades_to_store(&btc, &[read], SizeUnit::Base), [read]);
+        assert_eq!(trades_as_shown(&btc, vec![read], SizeUnit::Base), [read]);
+
+        // inverse sizes are not multiplied by the price
+        let bybit = info("BTCUSD", BybitInverse, None);
+        let usd = fill(1, price, 2500.0);
+        assert_eq!(trades_as_shown(&bybit, vec![usd], SizeUnit::Quote), [usd]);
+        let okx = info("BTC-USD-SWAP", OkexInverse, Some(100.0));
+        let contracts = fill(1, price, 25.0);
+        let shown = trades_as_shown(&okx, vec![contracts], SizeUnit::Quote);
+        assert_eq!(shown[0].qty, 2500.0);
+        assert_eq!(*trades_to_store(&okx, &shown, SizeUnit::Quote), [contracts]);
     }
 }

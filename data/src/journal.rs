@@ -1,6 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::Read;
 use uuid::Uuid;
 
 pub const JOURNAL_PATH: &str = "journal.json";
@@ -401,15 +399,7 @@ pub fn save_journal(entries: &[JournalEntry]) -> std::io::Result<()> {
 }
 
 pub fn load_journal() -> Vec<JournalEntry> {
-    let path = crate::data_path(Some(JOURNAL_PATH));
-    let Ok(mut file) = File::open(&path) else {
-        return Vec::new();
-    };
-    let mut contents = String::new();
-    if file.read_to_string(&mut contents).is_err() {
-        return Vec::new();
-    }
-    serde_json::from_str(&contents).unwrap_or_default()
+    crate::load_json_list(&crate::data_path(Some(JOURNAL_PATH)))
 }
 
 impl From<exchange::ImportTradeSide> for TradeSide {

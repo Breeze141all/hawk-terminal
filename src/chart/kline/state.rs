@@ -66,6 +66,8 @@ impl KlineChart {
     pub fn update_alert_price(&mut self, id: uuid::Uuid, new_price: f32) {
         if let Some(alert) = self.alerts.iter_mut().find(|a| a.id == id) {
             alert.target_price = new_price;
+            alert.last_checked_time = Some(chrono::Utc::now().timestamp_millis() as u64);
+            alert.initial_price = None;
         }
         self.invalidate_all();
     }
@@ -811,6 +813,7 @@ impl KlineChart {
                 AlertStatus::Muted | AlertStatus::Triggered => {
                     alert.triggered_at = None;
                     alert.last_checked_time = Some(now);
+                    alert.initial_price = None;
                     AlertStatus::Active
                 }
             };
@@ -1333,13 +1336,8 @@ impl KlineChart {
                 today,
             ) && !disk_trades.is_empty()
             {
-                let mut merged = std::mem::take(&mut self.raw_trades);
-                merged.extend(disk_trades);
-                merged.sort_by_key(|t| t.time);
-                merged.dedup_by(|a, b| {
-                    a.time == b.time && a.price == b.price && (a.qty - b.qty).abs() < 1e-5
-                });
-                self.raw_trades = merged;
+                self.raw_trades =
+                    exchange::trades::cache::merge_intraday_trades(&self.raw_trades, &disk_trades);
             }
         }
     }

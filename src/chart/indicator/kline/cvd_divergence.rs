@@ -2,7 +2,10 @@ use crate::chart::{
     Caches, Message, ViewState,
     indicator::{
         indicator_row,
-        kline::{FetchCtx, KlineIndicatorImpl},
+        kline::{
+            FetchCtx, KlineIndicatorImpl,
+            refill::{self, Rotation},
+        },
         plot::{PlotTooltip, line::LinePlot},
     },
 };
@@ -77,6 +80,7 @@ pub struct CvdDivergenceIndicator {
     perp_deltas: BTreeMap<u64, f32>,
     spot_deltas: BTreeMap<u64, f32>,
     spot_klines: BTreeMap<u64, f32>,
+    rotation: Rotation,
 }
 
 impl CvdDivergenceIndicator {
@@ -91,6 +95,7 @@ impl CvdDivergenceIndicator {
             perp_deltas: BTreeMap::new(),
             spot_deltas: BTreeMap::new(),
             spot_klines: BTreeMap::new(),
+            rotation: Rotation::default(),
         }
     }
 
@@ -238,21 +243,12 @@ impl KlineIndicatorImpl for CvdDivergenceIndicator {
     }
 
     fn fetch_range(&mut self, ctx: &FetchCtx) -> Option<FetchRange> {
-        if ctx.kline_latest == 0 || ctx.prefetch_earliest >= ctx.kline_latest {
-            return None;
-        }
-
-        let tf_ms = ctx.timeframe.to_milliseconds().max(60_000);
-        let lookback_ms = 500 * tf_ms;
-        let start = ctx
-            .visible_earliest
-            .max(ctx.kline_latest.saturating_sub(lookback_ms));
-
-        if self.spot_klines.is_empty() {
-            return Some(FetchRange::SpotKline(start, ctx.kline_latest));
-        }
-
-        None
+        let have = self
+            .spot_klines
+            .first_key_value()
+            .zip(self.spot_klines.last_key_value())
+            .map(|((&first, _), (&last, _))| (first, last));
+        self.rotation.pick(refill::missing_spot_ranges(have, ctx))
     }
 
     fn rebuild_from_source(&mut self, source: &PlotData<KlineDataPoint>) {
@@ -310,6 +306,9 @@ impl KlineIndicatorImpl for CvdDivergenceIndicator {
     }
 
     fn on_basis_change(&mut self, source: &PlotData<KlineDataPoint>) {
+        // Spot candles of the previous timeframe
+        self.spot_klines.clear();
+        self.spot_deltas.clear();
         self.rebuild_from_source(source);
     }
 

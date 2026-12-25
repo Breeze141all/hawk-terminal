@@ -2935,6 +2935,21 @@ fn test_evaluate_position_outcome_and_dragging() {
         }
     }
 
+    // A saved position whose end lies before its entry must not bring the chart down
+    for cutoff in [None, Some(150_000)] {
+        let outcome = evaluate_position_outcome(
+            &chart.data_source,
+            120_000,
+            100.0,
+            105.0,
+            95.0,
+            true,
+            60_000,
+            cutoff,
+        );
+        assert!(!outcome.is_entered && !outcome.is_closed);
+    }
+
     // Test 1: Long Position hits TP at candle 2 (t=120_000)
     let outcome_tp = evaluate_position_outcome(
         &chart.data_source,
@@ -4375,10 +4390,6 @@ fn test_all_kline_indicators_configurable_and_apply_settings() {
         data::chart::kline::CvdMarketScope::Chart
     );
     assert_eq!(
-        default_cfg.cvd_exchange_source,
-        data::chart::kline::CvdExchangeSource::Chart
-    );
-    assert_eq!(
         default_cfg.cvd_reset_period,
         data::chart::kline::CvdResetPeriod::None
     );
@@ -4427,7 +4438,6 @@ fn test_all_kline_indicators_configurable_and_apply_settings() {
     config.cvd_reset_daily = true;
     config.cvd_reset_period = data::chart::kline::CvdResetPeriod::Weekly;
     config.cvd_market_scope = data::chart::kline::CvdMarketScope::Dual;
-    config.cvd_exchange_source = data::chart::kline::CvdExchangeSource::Binance;
     config.cvd_style = data::chart::kline::CvdStyle::Histogram;
     config.cvd_color = TpoElementColor::Amber;
     config.cvd_secondary_color = TpoElementColor::Purple;
@@ -4453,4 +4463,249 @@ fn test_all_kline_indicators_configurable_and_apply_settings() {
     let serialized = serde_json::to_string(&config).expect("serialization failed");
     let deserialized: Config = serde_json::from_str(&serialized).expect("deserialization failed");
     assert_eq!(config, deserialized);
+}
+
+#[test]
+fn test_empty_chart_asks_for_candles_once_and_backs_off_after_a_failure() {
+    let mut chart = make_test_chart();
+    let requested = |chart: &mut KlineChart| match chart.invalidate(Some(Instant::now())) {
+        Some(Action::RequestFetch(reqs)) => Some(reqs[0].req_id),
+        _ => None,
+    };
+
+    let req_id = requested(&mut chart).expect("an empty chart needs candles");
+    assert_eq!(requested(&mut chart), None);
+
+    chart.fail_request(req_id, "offline");
+    assert_eq!(requested(&mut chart), None);
+}
+
+#[test]
+fn test_cvd_market_scopes_use_the_spot_candles_the_chart_receives() {
+    use crate::chart::indicator::kline::cvd::{CvdIndicator, CvdPoint};
+    use data::chart::kline::CvdMarketScope;
+
+    let time = 1_798_000_200_000u64;
+    let point = |scope: CvdMarketScope, deliver_spot: bool| -> Option<CvdPoint> {
+        let mut chart = make_test_chart();
+        let futures = Kline::new(
+            time,
+            100.0,
+            101.0,
+            99.0,
+            100.0,
+            exchange::VolumeSplit::BuySell {
+                buy: 500.0,
+                sell: 100.0,
+            },
+            chart.ticker_info.min_ticksize,
+        );
+        chart.insert_hist_klines(uuid::Uuid::new_v4(), &[futures]);
+        chart.config.cvd_market_scope = scope;
+        chart.toggle_indicator(KlineIndicator::Cvd);
+        if deliver_spot {
+            // 40 traded, 10 of it bought: delta -20
+            let spot = exchange::SpotKline::with_volumes(time, 100.0, 40.0, 10.0);
+            chart.insert_spot_klines(None, &[spot]);
+        }
+        chart.indicators[KlineIndicator::Cvd]
+            .as_ref()
+            .and_then(|indi| indi.as_any())
+            .and_then(|any| any.downcast_ref::<CvdIndicator>())
+            .and_then(|cvd| cvd.data.get(&time).copied())
+    };
+
+    assert_eq!(point(CvdMarketScope::Chart, false).unwrap().delta, 400.0);
+    assert_eq!(point(CvdMarketScope::Futures, true).unwrap().delta, 400.0);
+    assert_eq!(point(CvdMarketScope::Spot, true).unwrap().delta, -20.0);
+    assert_eq!(point(CvdMarketScope::Combined, true).unwrap().delta, 380.0);
+    let dual = point(CvdMarketScope::Dual, true).unwrap();
+    assert_eq!((dual.delta, dual.secondary_delta), (-20.0, Some(400.0)));
+
+    // Without spot data nothing is drawn, rather than futures under a spot label.
+    assert_eq!(point(CvdMarketScope::Spot, false), None);
+}
+
+#[test]
+fn test_spot_based_indicators_keep_requesting_new_candles() {
+    use crate::chart::indicator::kline::{FetchCtx, make_empty};
+    use exchange::fetcher::FetchRange;
+
+    const TF: u64 = 300_000;
+    let chart = make_test_chart();
+    let latest = 1_798_000_200_000u64;
+    let ctx = |kline_latest: u64| FetchCtx {
+        main_chart: &chart.chart,
+        timeframe: exchange::Timeframe::M5,
+        visible_earliest: latest,
+        kline_latest,
+        prefetch_earliest: latest,
+    };
+    let kline = |time: u64| {
+        Kline::new(
+            time,
+            100.0,
+            101.0,
+            99.0,
+            100.0,
+            exchange::VolumeSplit::Total(1.0),
+            chart.ticker_info.min_ticksize,
+        )
+    };
+
+    for which in [KlineIndicator::CvdDivergence, KlineIndicator::MarketPulse] {
+        let mut indi = make_empty(which);
+        indi.on_insert_klines(&[kline(latest)]);
+        indi.on_funding_rates(&[exchange::FundingRate {
+            time: latest,
+            rate: 0.0001,
+        }]);
+        indi.on_spot_klines(&[exchange::SpotKline::with_volumes(latest, 100.0, 40.0, 10.0)]);
+
+        assert_eq!(
+            indi.fetch_range(&ctx(latest + 6 * TF)),
+            Some(FetchRange::SpotKline(latest - TF, latest + 6 * TF)),
+            "{which}"
+        );
+    }
+
+    // The next funding settlement is requested as well.
+    let mut pulse = make_empty(KlineIndicator::MarketPulse);
+    pulse.on_insert_klines(&[kline(latest)]);
+    pulse.on_funding_rates(&[exchange::FundingRate {
+        time: latest,
+        rate: 0.0001,
+    }]);
+    let now = latest + 9 * 3_600_000;
+    assert_eq!(
+        pulse.fetch_range(&ctx(now)),
+        Some(FetchRange::FundingRate(latest + 1, now))
+    );
+}
+
+#[test]
+fn test_footprint_chart_reads_only_the_cache_of_its_own_market() {
+    use exchange::adapter::Exchange;
+
+    const HOUR: u64 = 3_600_000;
+    // A symbol of its own: the data folder is shared by all tests of this process.
+    const SYMBOL: &str = "OWNCACHEUSDT";
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let current = exchange::Timeframe::H1.bucket_start(now);
+    let past_day = chrono::DateTime::from_timestamp_millis((now - 24 * HOUR) as i64)
+        .unwrap()
+        .date_naive();
+    let day_start = past_day
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis() as u64;
+    let volume = exchange::VolumeSplit::BuySell {
+        buy: 10.0,
+        sell: 0.0,
+    };
+
+    let chart_of = |exchange: Exchange| {
+        let ticker_info =
+            exchange::TickerInfo::new(exchange::Ticker::new(SYMBOL, exchange), 0.1, 0.001, None);
+        let klines: Vec<Kline> = (0..60)
+            .map(|i| {
+                let time = current - i * HOUR;
+                let tick = ticker_info.min_ticksize;
+                Kline::new(time, 100.0, 100.0, 100.0, 100.0, volume, tick)
+            })
+            .collect();
+        let kind = KlineChartKind::Footprint {
+            clusters: ClusterKind::default(),
+            scaling: ClusterScaling::default(),
+            studies: Vec::new(),
+            show_bottom_volume: false,
+            aggregate: false,
+            aggregate_exchanges: Vec::new(),
+            history_lookback_days: Some(5),
+        };
+        KlineChart::new(
+            ViewConfig::default(),
+            Basis::Time(exchange::Timeframe::H1),
+            1.0,
+            &klines,
+            Vec::new(),
+            &[],
+            ticker_info,
+            &kind,
+            None,
+        )
+    };
+    let loaded_hours = |chart: &KlineChart| match &chart.data_source {
+        PlotData::TimeBased(ts) => ts
+            .datapoints
+            .range(day_start..day_start + 24 * HOUR)
+            .filter(|(_, dp)| !dp.footprint.is_empty())
+            .count(),
+        PlotData::TickBased(_) => 0,
+    };
+
+    // Bybit has the day in its cache.
+    let mut bybit = chart_of(Exchange::BybitLinear);
+    let step = bybit.chart.tick_size;
+    let day: Vec<(u64, KlineDataPoint)> = (0..24)
+        .map(|hour| {
+            let time = day_start + hour * HOUR;
+            let trade = Trade {
+                time: time + 1,
+                is_sell: false,
+                price: Price::from_f32(100.0),
+                qty: 10.0,
+            };
+            let mut dps =
+                data::aggr::time::aggregate_trades_for_day(&[trade], exchange::Timeframe::H1, step);
+            dps.remove(0)
+        })
+        .collect();
+    FootprintCache::new(
+        &data::data_path(None),
+        &bybit.ticker_info.ticker,
+        false,
+        exchange::Timeframe::H1,
+        step,
+    )
+    .save(past_day, &day, |_| Some(10.0));
+
+    // Missing candles are requested first, footprints on the following updates.
+    let update = |chart: &mut KlineChart| {
+        for _ in 0..3 {
+            chart.invalidate(Some(Instant::now()));
+        }
+    };
+    update(&mut bybit);
+    assert_eq!(loaded_hours(&bybit), 24);
+
+    let mut binance = chart_of(Exchange::BinanceLinear);
+    update(&mut binance);
+    assert_eq!(loaded_hours(&binance), 0);
+}
+
+#[test]
+fn test_an_aggregated_footprint_gives_nothing_to_the_file_of_its_ticker() {
+    let trade = |time| Trade {
+        time,
+        is_sell: false,
+        price: Price::from_f32(100.0),
+        qty: 1.0,
+    };
+    let mut chart = make_test_chart();
+    chart.raw_trades = vec![trade(500), trade(1_000), trade(1_500)];
+    let footprint = |aggregate| KlineChartKind::Footprint {
+        clusters: Default::default(),
+        scaling: Default::default(),
+        studies: vec![],
+        show_bottom_volume: false,
+        aggregate,
+        aggregate_exchanges: data::chart::kline::default_aggregate_exchanges(),
+        history_lookback_days: None,
+    };
+    chart.kind = footprint(false);
+    assert_eq!(chart.own_trades_since(1_000).len(), 2);
+    chart.kind = footprint(true);
+    assert!(chart.own_trades_since(1_000).is_empty());
 }

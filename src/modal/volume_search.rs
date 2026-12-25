@@ -2,7 +2,7 @@
 use crate::screen::dashboard::Dashboard;
 use crate::style::{self, Icon, icon_text};
 use chrono::{Datelike, NaiveDate};
-use data::chart::kline::KlineDataPoint;
+use data::chart::kline::{FootprintCache, KlineDataPoint};
 use data::chart::volume_search::{
     SortOrder, VolumeSearchQuery, VolumeSearchRow, VolumeSearchSortCol, VolumeSearchSummary,
     search_volume_candles, sort_rows,
@@ -1702,31 +1702,38 @@ pub fn exchange_data_folder(exchange: exchange::adapter::Exchange) -> &'static s
     }
 }
 
+/// Footprint cache of a market at the price step the search uses.
+fn footprint_cache(
+    ticker_info: &TickerInfo,
+    timeframe: Timeframe,
+    multiplier: TickMultiplier,
+) -> (FootprintCache, PriceStep) {
+    let base_step = PriceStep::from_f32_lossy(ticker_info.min_ticksize.into());
+    let step = PriceStep {
+        units: base_step.units.saturating_mul(multiplier.0 as i64).max(1),
+    };
+    let cache = FootprintCache::new(
+        &data::data_path(None),
+        &ticker_info.ticker,
+        false,
+        timeframe,
+        step,
+    );
+    (cache, step)
+}
+
 pub fn scan_local_cache_for_day(
     ticker_info: &TickerInfo,
     day: NaiveDate,
     timeframe: Timeframe,
     multiplier: TickMultiplier,
 ) -> Option<Vec<(u64, KlineDataPoint)>> {
-    let (symbol, _) = ticker_info.ticker.to_full_symbol_and_type();
-    let base_data_path = data::data_path(None);
-    let base_step = PriceStep::from_f32_lossy(ticker_info.min_ticksize.into());
-    let effective_step = PriceStep {
-        units: base_step.units.saturating_mul(multiplier.0 as i64).max(1),
-    };
-    let cache_path = data::chart::kline::footprint_cache_path(
-        &base_data_path,
-        &symbol,
-        timeframe,
-        effective_step,
-        day,
-    );
+    let (footprint_cache, effective_step) = footprint_cache(ticker_info, timeframe, multiplier);
     let today = chrono::Utc::now().date_naive();
 
     // Tier 1: Footprint cache (.fst / .bin)
     if day < today
-        && cache_path.exists()
-        && let Some(dps) = data::chart::kline::load_daily_footprint(&cache_path)
+        && let Some(dps) = footprint_cache.load(day, |_| None)
     {
         return Some(dps);
     }
@@ -1750,15 +1757,8 @@ pub fn scan_local_cache_for_day(
     {
         let dps = data::aggr::time::aggregate_trades_for_day(&trades, timeframe, effective_step);
         if !dps.is_empty() {
-            let interval_ms = timeframe.to_milliseconds();
-            let expected_count =
-                86_400_000u64.checked_div(interval_ms).unwrap_or(1).max(1) as usize;
-            let is_day_complete = dps.len() >= expected_count
-                && dps
-                    .iter()
-                    .all(|(_, dp)| dp.kline.volume.is_zero() || !dp.footprint.is_empty());
-            if day < today && is_day_complete {
-                let _ = data::chart::kline::save_daily_footprint(&cache_path, &dps);
+            if day < today && data::aggr::time::is_complete_footprint_day(&dps, timeframe) {
+                footprint_cache.save(day, &dps, |_| None);
             }
             return Some(dps);
         }
@@ -1774,20 +1774,9 @@ pub fn scan_all_local_cached_days(
 ) -> BTreeMap<u64, KlineDataPoint> {
     let mut datapoints = BTreeMap::new();
     let (symbol, _) = ticker_info.ticker.to_full_symbol_and_type();
-    let base_data_path = data::data_path(None);
-    let base_step = PriceStep::from_f32_lossy(ticker_info.min_ticksize.into());
-    let effective_step = PriceStep {
-        units: base_step.units.saturating_mul(multiplier.0 as i64).max(1),
-    };
-    let fp_dir = base_data_path
-        .join("footprint")
-        .join(symbol.to_uppercase())
-        .join(timeframe.to_string())
-        .join(effective_step.units.to_string());
+    let (footprint_cache, _) = footprint_cache(ticker_info, timeframe, multiplier);
 
-    if fp_dir.exists()
-        && let Ok(entries) = std::fs::read_dir(&fp_dir)
-    {
+    if let Ok(entries) = std::fs::read_dir(footprint_cache.dir()) {
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(ext) = path.extension()
@@ -1841,19 +1830,7 @@ pub async fn download_and_cache_day(
 ) -> Result<(NaiveDate, Vec<(u64, KlineDataPoint)>), String> {
     let exchange_folder = exchange_data_folder(ticker_info.exchange());
     let trades_data_path = data::data_path(Some(&format!("market_data/{exchange_folder}/")));
-    let (symbol, _) = ticker_info.ticker.to_full_symbol_and_type();
-    let base_data_path = data::data_path(None);
-    let base_step = PriceStep::from_f32_lossy(ticker_info.min_ticksize.into());
-    let effective_step = PriceStep {
-        units: base_step.units.saturating_mul(multiplier.0 as i64).max(1),
-    };
-    let cache_path = data::chart::kline::footprint_cache_path(
-        &base_data_path,
-        &symbol,
-        timeframe,
-        effective_step,
-        day,
-    );
+    let (footprint_cache, effective_step) = footprint_cache(&ticker_info, timeframe, multiplier);
     let today = chrono::Utc::now().date_naive();
 
     let day_start = day
@@ -1864,6 +1841,21 @@ pub async fn download_and_cache_day(
     let day_end = day_start.saturating_add(86_400_000);
     let now_ms = chrono::Utc::now().timestamp_millis() as u64;
     let to_time = day_end.min(now_ms);
+
+    // A day cached before markets had their own folders spares the download, if the candles
+    // confirm that it is this market's.
+    if day < today
+        && footprint_cache.has_shared_file(day)
+        && let Ok(klines) =
+            exchange::adapter::fetch_klines(ticker_info, timeframe, Some((day_start, day_end - 1)))
+                .await
+    {
+        let volumes: BTreeMap<u64, f64> =
+            klines.iter().map(|k| (k.time, k.volume.total())).collect();
+        if let Some(dps) = footprint_cache.load(day, |time| volumes.get(&time).copied()) {
+            return Ok((day, dps));
+        }
+    }
 
     let mut latest_trade_t = day_start;
     let mut all_trades = Vec::new();
@@ -1931,16 +1923,8 @@ pub async fn download_and_cache_day(
     };
 
     let dps = data::aggr::time::aggregate_trades_for_day(&trades, timeframe, effective_step);
-    if !dps.is_empty() {
-        let interval_ms = timeframe.to_milliseconds();
-        let expected_count = 86_400_000u64.checked_div(interval_ms).unwrap_or(1).max(1) as usize;
-        let is_day_complete = dps.len() >= expected_count
-            && dps
-                .iter()
-                .all(|(_, dp)| dp.kline.volume.is_zero() || !dp.footprint.is_empty());
-        if day < today && is_day_complete {
-            let _ = data::chart::kline::save_daily_footprint(&cache_path, &dps);
-        }
+    if day < today && data::aggr::time::is_complete_footprint_day(&dps, timeframe) {
+        footprint_cache.save(day, &dps, |_| None);
     }
 
     Ok((day, dps))
