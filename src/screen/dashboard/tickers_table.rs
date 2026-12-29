@@ -668,6 +668,7 @@ impl TickersTable {
         _exchange: Exchange,
         info: HashMap<Ticker, Option<TickerInfo>>,
     ) {
+        exchange::remember_ticker_info(info.values().flatten().copied());
         for (ticker, ticker_info) in info.into_iter() {
             self.tickers_info.insert(ticker, ticker_info);
         }
