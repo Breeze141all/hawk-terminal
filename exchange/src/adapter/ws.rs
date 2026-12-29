@@ -3,8 +3,6 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 
-use crate::adapter::MarketKind;
-
 /// Maximum number of queued WebSocket frames to drain in a single tick.
 pub const MAX_DRAIN_PER_TICK: usize = 256;
 
@@ -19,10 +17,10 @@ pub const HYPERLIQUID_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::ping_after_i
 );
 
 pub const BYBIT_PING_PAYLOAD: &[u8] = br#"{"op":"ping"}"#;
-pub const BYBIT_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::ping_after_idle_text(
+pub const BYBIT_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::periodic_text(
     BYBIT_PING_PAYLOAD,
     Duration::from_secs(20),
-    Duration::from_secs(20),
+    Duration::from_secs(45),
 );
 
 pub const OKX_PING_PAYLOAD: &[u8] = b"ping";
@@ -32,13 +30,20 @@ pub const OKX_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::ping_after_idle_text
     Duration::from_secs(20),
 );
 
-pub fn binance_heartbeat_policy(market: MarketKind) -> HeartbeatPolicy {
-    let silence_timeout = match market {
-        MarketKind::Spot => Duration::from_secs(45),
-        MarketKind::LinearPerps | MarketKind::InversePerps => Duration::from_secs(240),
-    };
-    HeartbeatPolicy::server_driven(silence_timeout)
-}
+pub const MEXC_PING_PAYLOAD: &[u8] = br#"{"method":"ping"}"#;
+pub const MEXC_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::periodic_text(
+    MEXC_PING_PAYLOAD,
+    Duration::from_secs(15),
+    Duration::from_secs(45),
+);
+
+/// Binance and Coinbase have no ping message of their own. Binance futures ping the client only
+/// every three minutes, too long to wait before a dead connection shows.
+pub const PING_FRAME_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::PingAfterIdle {
+    ping: PingPayload::OpCode(b""),
+    idle_for: Duration::from_secs(20),
+    response_timeout: Duration::from_secs(20),
+};
 
 /// Outbound heartbeat payload specification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +375,8 @@ pub async fn run_ws_connection<R, W>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connect::WsConnection;
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn test_heartbeat_idle_policy_deadlines_and_actions() {
@@ -475,5 +482,126 @@ mod tests {
             received += 1;
         }
         assert_eq!(received, 4, "channel must cap queued frames at capacity");
+    }
+
+    type Pipe = tokio::io::DuplexStream;
+
+    /// A connection to a server the test plays, down to the bytes of its frames.
+    fn connection(policy: HeartbeatPolicy) -> (WsConnection, Pipe) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut socket =
+            fastwebsockets::WebSocket::after_handshake(client, fastwebsockets::Role::Client);
+        socket.set_auto_pong(false);
+        let (reader, writer) = socket.split(tokio::io::split);
+        let reader = FragmentCollectorRead::new(reader);
+        (WsConnection::start(reader, writer, policy), server)
+    }
+
+    #[tokio::test]
+    async fn test_a_read_dropped_in_the_middle_of_a_frame_loses_nothing() {
+        let (mut ws, mut server) = connection(PING_FRAME_HEARTBEAT);
+        // One text frame of 300 bytes that comes in three pieces, and one after it.
+        let mut frame = vec![0x81, 126, 1, 44];
+        frame.extend_from_slice(&[b'a'; 300]);
+        for piece in [&frame[..3], &frame[3..100]] {
+            server.write_all(piece).await.unwrap();
+            tokio::select! {
+                message = ws.next_text() => panic!("half a frame was taken for {message:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        server.write_all(&frame[100..]).await.unwrap();
+        server.write_all(&[0x81, 2, b'o', b'k']).await.unwrap();
+
+        assert_eq!(ws.next_text().await.unwrap(), vec![b'a'; 300]);
+        assert_eq!(ws.next_text().await.unwrap(), b"ok");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_silent_network_ends_the_connection() {
+        for policy in [
+            PING_FRAME_HEARTBEAT,
+            BYBIT_HEARTBEAT,
+            OKX_HEARTBEAT,
+            MEXC_HEARTBEAT,
+        ] {
+            let (mut ws, _server) = connection(policy);
+            let started = Instant::now();
+            let ended = tokio::time::timeout(Duration::from_secs(300), ws.next_text()).await;
+            assert!(ended.expect("the silence went unnoticed").is_err());
+            assert!(started.elapsed() <= Duration::from_secs(46), "{policy:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "network: every exchange must answer our pings on a quiet connection"]
+    async fn test_exchanges_answer_our_pings() {
+        // Nothing is subscribed to, so only the answers keep a connection alive.
+        let quick = |ping| HeartbeatPolicy::PingAfterIdle {
+            ping,
+            idle_for: Duration::from_secs(2),
+            response_timeout: Duration::from_secs(4),
+        };
+        let venues = [
+            (
+                "stream.binance.com",
+                "wss://stream.binance.com/ws/x",
+                PingPayload::OpCode(b""),
+            ),
+            (
+                "fstream.binance.com",
+                "wss://fstream.binance.com/ws/x",
+                PingPayload::OpCode(b""),
+            ),
+            (
+                "dstream.binance.com",
+                "wss://dstream.binance.com/ws/x",
+                PingPayload::OpCode(b""),
+            ),
+            (
+                "advanced-trade-ws.coinbase.com",
+                "/",
+                PingPayload::OpCode(b""),
+            ),
+            (
+                "stream.bybit.com",
+                "wss://stream.bybit.com/v5/public/linear",
+                PingPayload::Text(BYBIT_PING_PAYLOAD),
+            ),
+            (
+                "ws.okx.com",
+                "wss://ws.okx.com/ws/v5/public",
+                PingPayload::Text(OKX_PING_PAYLOAD),
+            ),
+            (
+                "contract.mexc.com",
+                "wss://contract.mexc.com/edge",
+                PingPayload::Text(MEXC_PING_PAYLOAD),
+            ),
+        ];
+        let checks = venues.map(|(domain, url, ping)| async move {
+            let mut ws = match WsConnection::open(domain, url, quick(ping), &[]).await {
+                Ok(ws) => ws,
+                Err(e) => return Some(format!("{domain}: {e}")),
+            };
+            // Coinbase itself closes a connection without subscriptions after 5 seconds.
+            let patience = if domain.contains("coinbase") { 4 } else { 14 };
+            let end = tokio::time::sleep(Duration::from_secs(patience));
+            tokio::pin!(end);
+            loop {
+                tokio::select! {
+                    _ = &mut end => return None,
+                    message = ws.next_text() => if let Err(e) = message {
+                        return Some(format!("{domain}: {e}"));
+                    }
+                }
+            }
+        });
+        let failed: Vec<String> = iced_futures::futures::future::join_all(checks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }

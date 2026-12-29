@@ -38,3 +38,6 @@ smallvec = "1.15.1"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 zeroize = "1.8"
 tempfile = "3.23"
+
+[dev-dependencies]
+tokio = { version = "1.43", default-features = false, features = ["test-util"] }

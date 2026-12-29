@@ -3,7 +3,7 @@ use super::{
         Exchange, Kline, MarketKind, OpenInterest, Price, PushFrequency, SizeUnit, StreamKind,
         Ticker, TickerInfo, TickerStats, Timeframe, Trade,
         adapter::StreamTicksize,
-        connect::{State, connect_ws},
+        connect::{State, WsConnection},
         de_string_to_f32, de_string_to_u64,
         depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
         is_symbol_supported,
@@ -13,7 +13,7 @@ use super::{
     AdapterError, Event,
 };
 
-use fastwebsockets::{Frame, OpCode};
+use crate::adapter::ws::BYBIT_HEARTBEAT;
 use iced_futures::{
     futures::{SinkExt, Stream, channel::mpsc},
     stream,
@@ -283,24 +283,8 @@ async fn try_connect(
         }
     );
 
-    match connect_ws(WS_DOMAIN, &url).await {
-        Ok(mut websocket) => {
-            if let Err(e) = websocket
-                .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                    streams.to_string().as_bytes(),
-                )))
-                .await
-            {
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                let _ = output
-                    .send(Event::Disconnected(
-                        exchange,
-                        format!("Failed subscribing: {e}"),
-                    ))
-                    .await;
-                return State::Disconnected;
-            }
-
+    match WsConnection::open(WS_DOMAIN, &url, BYBIT_HEARTBEAT, &[streams.to_string()]).await {
+        Ok(websocket) => {
             let _ = output.send(Event::Connected(exchange)).await;
             State::Connected(websocket)
         }
@@ -370,105 +354,93 @@ pub fn connect_market_stream(
                 }
                 State::Connected(websocket) => {
                     tokio::select! {
-                        frame_res = websocket.read_frame() => match frame_res {
-                            Ok(msg) => match msg.opcode {
-                                OpCode::Text => {
-                                    if let Ok(data) = feed_de(&msg.payload[..], Some(ticker), market_type) {
-                                        match data {
-                                            StreamData::Trade(de_trade_vec) => {
-                                                for de_trade in &de_trade_vec {
-                                                    let price = Price::from_f32(de_trade.price)
-                                                        .round_to_min_tick(ticker_info.min_ticksize);
-                                                    let qty = ticker_info.shown_qty(
-                                                        de_trade.qty,
-                                                        price,
-                                                        volume_size_unit(),
-                                                    );
+                        frame_res = websocket.next_text() => match frame_res {
+                            Ok(msg) => {
+                                if let Ok(data) = feed_de(&msg[..], Some(ticker), market_type) {
+                                    match data {
+                                        StreamData::Trade(de_trade_vec) => {
+                                            for de_trade in &de_trade_vec {
+                                                let price = Price::from_f32(de_trade.price)
+                                                    .round_to_min_tick(ticker_info.min_ticksize);
+                                                let qty = ticker_info.shown_qty(
+                                                    de_trade.qty,
+                                                    price,
+                                                    volume_size_unit(),
+                                                );
 
-                                                    let trade = Trade {
-                                                        time: de_trade.time,
-                                                        is_sell: de_trade.is_sell == "Sell",
-                                                        price,
-                                                        qty,
-                                                    };
-
-                                                    trades_buffer.push(trade);
-                                                }
-                                            }
-                                            StreamData::Depth(de_depth, data_type, time) => {
-                                                let depth = DepthPayload {
-                                                    last_update_id: de_depth.update_id,
-                                                    time,
-                                                    bids: de_depth
-                                                        .bids
-                                                        .iter()
-                                                        .map(|x| DeOrder {
-                                                            price: x.price,
-                                                            qty: if size_in_quote_ccy {
-                                                                (x.qty * x.price).round()
-                                                            } else {
-                                                                x.qty
-                                                            },
-                                                        })
-                                                        .collect(),
-                                                    asks: de_depth
-                                                        .asks
-                                                        .iter()
-                                                        .map(|x| DeOrder {
-                                                            price: x.price,
-                                                            qty: if size_in_quote_ccy {
-                                                                (x.qty * x.price).round()
-                                                            } else {
-                                                                x.qty
-                                                            },
-                                                        })
-                                                        .collect(),
+                                                let trade = Trade {
+                                                    time: de_trade.time,
+                                                    is_sell: de_trade.is_sell == "Sell",
+                                                    price,
+                                                    qty,
                                                 };
 
-                                                if (data_type == "snapshot") || (depth.last_update_id == 1)
-                                                {
-                                                    orderbook.update(
-                                                        DepthUpdate::Snapshot(depth),
-                                                        ticker_info.min_ticksize,
-                                                    );
-                                                } else if data_type == "delta" {
-                                                    orderbook.update(
-                                                        DepthUpdate::Diff(depth),
-                                                        ticker_info.min_ticksize,
-                                                    );
+                                                trades_buffer.push(trade);
+                                            }
+                                        }
+                                        StreamData::Depth(de_depth, data_type, time) => {
+                                            let depth = DepthPayload {
+                                                last_update_id: de_depth.update_id,
+                                                time,
+                                                bids: de_depth
+                                                    .bids
+                                                    .iter()
+                                                    .map(|x| DeOrder {
+                                                        price: x.price,
+                                                        qty: if size_in_quote_ccy {
+                                                            (x.qty * x.price).round()
+                                                        } else {
+                                                            x.qty
+                                                        },
+                                                    })
+                                                    .collect(),
+                                                asks: de_depth
+                                                    .asks
+                                                    .iter()
+                                                    .map(|x| DeOrder {
+                                                        price: x.price,
+                                                        qty: if size_in_quote_ccy {
+                                                            (x.qty * x.price).round()
+                                                        } else {
+                                                            x.qty
+                                                        },
+                                                    })
+                                                    .collect(),
+                                            };
 
-                                                    let _ = output
-                                                        .send(Event::DepthReceived(
-                                                            StreamKind::DepthAndTrades {
-                                                                ticker_info,
-                                                                depth_aggr: StreamTicksize::Client,
-                                                                push_freq,
-                                                            },
-                                                            time,
-                                                            orderbook.depth.clone(),
-                                                            std::mem::take(&mut trades_buffer)
-                                                                .into_boxed_slice(),
-                                                        ))
-                                                        .await;
-                                                }
+                                            if (data_type == "snapshot") || (depth.last_update_id == 1)
+                                            {
+                                                orderbook.update(
+                                                    DepthUpdate::Snapshot(depth),
+                                                    ticker_info.min_ticksize,
+                                                );
+                                            } else if data_type == "delta" {
+                                                orderbook.update(
+                                                    DepthUpdate::Diff(depth),
+                                                    ticker_info.min_ticksize,
+                                                );
+
+                                                let _ = output
+                                                    .send(Event::DepthReceived(
+                                                        StreamKind::DepthAndTrades {
+                                                            ticker_info,
+                                                            depth_aggr: StreamTicksize::Client,
+                                                            push_freq,
+                                                        },
+                                                        time,
+                                                        orderbook.depth.clone(),
+                                                        std::mem::take(&mut trades_buffer)
+                                                            .into_boxed_slice(),
+                                                    ))
+                                                    .await;
                                             }
-                                            _ => {
-                                                log::warn!("Unknown data received");
-                                            }
+                                        }
+                                        _ => {
+                                            log::warn!("Unknown data received");
                                         }
                                     }
                                 }
-                                OpCode::Close => {
-                                    state = State::Disconnected;
-                                    let _ = output
-                                        .send(Event::Disconnected(
-                                            exchange,
-                                            "Connection closed".to_string(),
-                                        ))
-                                        .await;
-                                }
-                                _ => {}
-                            },
+                            }
                             Err(e) => {
                                 state = State::Disconnected;
                                 let _ = output
@@ -543,70 +515,54 @@ pub fn connect_kline_stream(
 
                     state = try_connect(&subscribe_message, market_type, &mut output).await;
                 }
-                State::Connected(websocket) => match websocket.read_frame().await {
-                    Ok(msg) => match msg.opcode {
-                        OpCode::Text => {
-                            if let Ok(StreamData::Kline(ticker, de_kline_vec)) =
-                                feed_de(&msg.payload[..], None, market_type)
-                            {
-                                for de_kline in &de_kline_vec {
-                                    let volume = if size_in_quote_ccy {
-                                        (de_kline.volume * de_kline.close).round()
-                                    } else {
-                                        de_kline.volume
-                                    };
+                State::Connected(websocket) => match websocket.next_text().await {
+                    Ok(msg) => {
+                        if let Ok(StreamData::Kline(ticker, de_kline_vec)) =
+                            feed_de(&msg[..], None, market_type)
+                        {
+                            for de_kline in &de_kline_vec {
+                                let volume = if size_in_quote_ccy {
+                                    (de_kline.volume * de_kline.close).round()
+                                } else {
+                                    de_kline.volume
+                                };
 
-                                    if let Some(timeframe) = string_to_timeframe(&de_kline.interval)
-                                    {
-                                        if let Some(info) = ticker_info_map.get(&ticker) {
-                                            let ticker_info = *info;
+                                if let Some(timeframe) = string_to_timeframe(&de_kline.interval) {
+                                    if let Some(info) = ticker_info_map.get(&ticker) {
+                                        let ticker_info = *info;
 
-                                            let kline = Kline::new(
-                                                de_kline.time,
-                                                de_kline.open,
-                                                de_kline.high,
-                                                de_kline.low,
-                                                de_kline.close,
-                                                crate::VolumeSplit::Total(f64::from(volume)),
-                                                ticker_info.min_ticksize,
-                                            );
-
-                                            let _ = output
-                                                .send(Event::KlineReceived(
-                                                    StreamKind::Kline {
-                                                        ticker_info,
-                                                        timeframe,
-                                                    },
-                                                    kline,
-                                                ))
-                                                .await;
-                                        } else {
-                                            log::error!(
-                                                "Ticker info not found for ticker: {}",
-                                                ticker
-                                            );
-                                        }
-                                    } else {
-                                        log::error!(
-                                            "Failed to find timeframe: {}, {:?}",
-                                            de_kline.interval,
-                                            streams
+                                        let kline = Kline::new(
+                                            de_kline.time,
+                                            de_kline.open,
+                                            de_kline.high,
+                                            de_kline.low,
+                                            de_kline.close,
+                                            crate::VolumeSplit::Total(f64::from(volume)),
+                                            ticker_info.min_ticksize,
                                         );
+
+                                        let _ = output
+                                            .send(Event::KlineReceived(
+                                                StreamKind::Kline {
+                                                    ticker_info,
+                                                    timeframe,
+                                                },
+                                                kline,
+                                            ))
+                                            .await;
+                                    } else {
+                                        log::error!("Ticker info not found for ticker: {}", ticker);
                                     }
+                                } else {
+                                    log::error!(
+                                        "Failed to find timeframe: {}, {:?}",
+                                        de_kline.interval,
+                                        streams
+                                    );
                                 }
                             }
                         }
-                        OpCode::Close => {
-                            state = State::Disconnected;
-                            let _ = output
-                                .send(Event::Disconnected(
-                                    exchange,
-                                    "Connection closed".to_string(),
-                                ))
-                                .await;
-                        }
-                        _ => {}
-                    },
+                    }
                     Err(e) => {
                         state = State::Disconnected;
                         let _ = output

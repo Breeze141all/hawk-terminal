@@ -21,7 +21,7 @@ pub mod ws;
 
 pub use trade_import::{
     ImportCredentials, ImportExchangeKind, ImportTradeSide, ImportedTrade, RawFill,
-    deduplicate_trades, fetch_exchange_trades, reconstruct_trades_fifo,
+    fetch_exchange_trades, reconstruct_trades_fifo,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -965,5 +965,123 @@ mod tests {
             d1, d3,
             "Duplicate pane/popout specs must collapse and produce identical stable order"
         );
+    }
+
+    type EventStream = std::pin::Pin<Box<dyn iced_futures::futures::Stream<Item = Event> + Send>>;
+
+    fn live_streams(info: TickerInfo) -> (EventStream, EventStream) {
+        let market = info.market_type();
+        let push = PushFrequency::ServerDefault;
+        // Two timeframes on one connection: a candle must come under its own.
+        let candles = vec![(info, Timeframe::M5), (info, Timeframe::H1)];
+        match info.exchange().venue() {
+            Venue::Binance => (
+                Box::pin(binance::connect_kline_stream(candles, market)),
+                Box::pin(binance::connect_market_stream(info, push)),
+            ),
+            Venue::Bybit => (
+                Box::pin(bybit::connect_kline_stream(candles, market)),
+                Box::pin(bybit::connect_market_stream(info, push)),
+            ),
+            Venue::Okex => (
+                Box::pin(okex::connect_kline_stream(candles, market)),
+                Box::pin(okex::connect_market_stream(info, push)),
+            ),
+            Venue::Mexc => (
+                Box::pin(mexc::connect_kline_stream(candles, market)),
+                Box::pin(mexc::connect_market_stream(info, push)),
+            ),
+            Venue::Coinbase => (
+                Box::pin(coinbase::connect_kline_stream(candles, market)),
+                Box::pin(coinbase::connect_market_stream(info, push)),
+            ),
+            Venue::Hyperliquid => unreachable!("has tests of its own"),
+        }
+    }
+
+    /// The hourly candle of the stream against the one of the history, and the order book.
+    async fn check_live_market(symbol: &str, exchange: Exchange) -> Result<(), String> {
+        use iced_futures::futures::StreamExt;
+        const HOUR: u64 = 3_600_000;
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(40);
+
+        let tickers = fetch_ticker_info(exchange)
+            .await
+            .map_err(|e| e.to_string())?;
+        let info = tickers
+            .get(&Ticker::new(symbol, exchange))
+            .copied()
+            .flatten()
+            .ok_or("no such ticker")?;
+        let (mut candles, mut market) = live_streams(info);
+
+        let live = async {
+            while let Some(event) = candles.next().await {
+                if let Event::KlineReceived(StreamKind::Kline { timeframe, .. }, kline) = event
+                    && timeframe == Timeframe::H1
+                {
+                    return Ok(kline);
+                }
+            }
+            Err("the candle stream ended")
+        };
+        let live = tokio::time::timeout(PATIENCE, live)
+            .await
+            .map_err(|_| "no hourly candle")??;
+        let range = Some((live.time - 2 * HOUR, live.time + HOUR));
+        let history = fetch_klines(info, Timeframe::H1, range)
+            .await
+            .map_err(|e| e.to_string())?;
+        let same = history
+            .iter()
+            .find(|k| k.time == live.time)
+            .ok_or("the history has no candle of that time")?;
+        let ratio = live.volume.total() / same.volume.total();
+        if !(0.8..1.25).contains(&ratio) {
+            return Err(format!("live {:?}, history {:?}", live.volume, same.volume));
+        }
+
+        let book = async {
+            while let Some(event) = market.next().await {
+                if let Event::DepthReceived(_, _, depth, _) = event
+                    && !depth.bids.is_empty()
+                    && !depth.asks.is_empty()
+                {
+                    return Ok(());
+                }
+            }
+            Err("the market stream ended")
+        };
+        tokio::time::timeout(PATIENCE, book)
+            .await
+            .map_err(|_| "no order book")??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "network: compares live candles of every exchange with their history"]
+    async fn test_live_candles_have_the_volume_of_the_history() {
+        let markets = [
+            ("BTCUSDT", Exchange::BinanceLinear),
+            ("BTCUSD_PERP", Exchange::BinanceInverse),
+            ("BTCUSDT", Exchange::BinanceSpot),
+            ("BTCUSDT", Exchange::BybitLinear),
+            ("BTCUSD", Exchange::BybitInverse),
+            ("BTC-USDT-SWAP", Exchange::OkexLinear),
+            ("BTC-USD-SWAP", Exchange::OkexInverse),
+            ("BTC_USDT", Exchange::MexcLinear),
+            ("BTC_USD", Exchange::MexcInverse),
+            ("BTC-USD", Exchange::CoinbaseSpot),
+        ];
+        let checks = markets.map(|(symbol, exchange)| async move {
+            let result = check_live_market(symbol, exchange).await;
+            result.err().map(|e| format!("{exchange} {symbol}: {e}"))
+        });
+        let failed: Vec<String> = iced_futures::futures::future::join_all(checks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }

@@ -2,16 +2,14 @@ use crate::{
     Kline, Price, PushFrequency, SizeUnit, StreamKind, Ticker, TickerInfo, TickerStats, Timeframe,
     Trade,
     adapter::{AdapterError, Event, Exchange, MarketKind, StreamTicksize},
-    connect::{State, connect_ws},
+    connect::{State, WsConnection},
     depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
     is_symbol_supported,
     limiter::{FixedWindowBucket, RateLimiter, http_request_with_limiter},
     volume_size_unit,
 };
 
-use fastwebsockets::{FragmentCollector, Frame, OpCode};
-use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
+use crate::adapter::ws::MEXC_HEARTBEAT;
 use iced_futures::{
     futures::{SinkExt, Stream},
     stream,
@@ -27,8 +25,6 @@ use tokio::sync::Mutex;
 const FETCH_DOMAIN: &str = "https://api.mexc.com/api";
 const MEXC_FUTURES_WS_DOMAIN: &str = "contract.mexc.com";
 const MEXC_FUTURES_WS_PATH: &str = "/edge";
-
-const PING_INTERVAL_SECS: u64 = 15;
 
 const LIMIT: usize = 20;
 const REFILL_RATE: Duration = Duration::from_secs(2);
@@ -121,10 +117,9 @@ pub struct SonicKline {
     pub low: f32,
     #[serde(rename = "c")]
     pub close: f32,
+    /// In contracts. (`a` is the turnover in the settlement coin.)
     #[serde(rename = "q")]
-    pub quote_volume: Option<f32>,
-    #[serde(rename = "a")]
-    pub amount: Option<f32>,
+    pub contracts: f32,
     #[serde(rename = "interval")]
     pub interval: Option<String>,
     #[serde(rename = "symbol")]
@@ -533,8 +528,6 @@ pub async fn fetch_klines(
     })?;
 
     let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
-    let contract_size = ticker_info.effective_contract_size().unwrap_or(1.0);
-
     let mut url = match market_type {
         MarketKind::Spot => format!(
             "{FETCH_DOMAIN}/v3/klines?symbol={}&interval={}",
@@ -639,11 +632,8 @@ pub async fn fetch_klines(
                         AdapterError::ParseError("Vol value not found".to_string())
                     })? as f32;
 
-                    let normalized_vol = if size_in_quote_ccy {
-                        vol * contract_size * close
-                    } else {
-                        vol * contract_size
-                    };
+                    let normalized_vol =
+                        ticker_info.contracts_as_shown(vol, close, volume_size_unit());
 
                     Ok(Kline::new(
                         timestamp,
@@ -674,20 +664,17 @@ fn turnover_in_usd(turnover: f32, last_price: f32, market_type: MarketKind) -> f
 /// Converts order book sizes from contracts.
 #[derive(Clone, Copy)]
 struct ContractScale {
-    contract_size: f32,
-    size_in_quote_ccy: bool,
+    ticker_info: TickerInfo,
+    unit: SizeUnit,
 }
 
 impl ContractScale {
     fn order(self, price: f32, contracts: f32) -> DeOrder {
-        let qty = contracts * self.contract_size;
         DeOrder {
             price,
-            qty: if self.size_in_quote_ccy {
-                qty * price
-            } else {
-                qty
-            },
+            qty: self
+                .ticker_info
+                .contracts_as_shown(contracts, price, self.unit),
         }
     }
 
@@ -715,23 +702,6 @@ async fn fetch_depth_snapshot(
         bids: scale.orders(&snapshot.data.bids),
         asks: scale.orders(&snapshot.data.asks),
     })
-}
-
-async fn send_ping(
-    websocket: &mut FragmentCollector<TokioIo<Upgraded>>,
-) -> Result<(), &'static str> {
-    let ping_msg = json!({"method": "ping"});
-    if websocket
-        .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-            ping_msg.to_string().as_bytes(),
-        )))
-        .await
-        .is_err()
-    {
-        log::error!("Failed to send MEXC ping");
-        return Err("Failed to send ping");
-    }
-    Ok(())
 }
 
 fn feed_de(
@@ -826,49 +796,29 @@ pub fn connect_market_stream(
         let mut orderbook = LocalDepthCache::default();
         let mut trades_buffer: Vec<Trade> = Vec::new();
 
-        let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
-        let contract_size = ticker_info.effective_contract_size().unwrap_or(1.0);
-
         let scale = ContractScale {
-            contract_size,
-            size_in_quote_ccy,
+            ticker_info,
+            unit: volume_size_unit(),
         };
 
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(PING_INTERVAL_SECS));
         let mut snapshot_time: u64 = 0;
 
         loop {
             match &mut state {
                 State::Disconnected => {
                     let url = format!("wss://{MEXC_FUTURES_WS_DOMAIN}{MEXC_FUTURES_WS_PATH}");
-                    match connect_ws(MEXC_FUTURES_WS_DOMAIN, &url).await {
-                        Ok(mut websocket) => {
-                            let depth_sub = json!({
-                                "method": "sub.depth",
-                                "param": { "symbol": symbol_str }
-                            });
-                            let deal_sub = json!({
-                                "method": "sub.deal",
-                                "param": { "symbol": symbol_str }
-                            });
-
-                            let res1 = websocket
-                                .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                                    depth_sub.to_string().as_bytes(),
-                                )))
-                                .await;
-
-                            let res2 = websocket
-                                .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                                    deal_sub.to_string().as_bytes(),
-                                )))
-                                .await;
-
-                            if res1.is_err() || res2.is_err() {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                continue;
-                            }
-
+                    let subscriptions = ["sub.depth", "sub.deal"].map(|method| {
+                        json!({ "method": method, "param": { "symbol": symbol_str } }).to_string()
+                    });
+                    match WsConnection::open(
+                        MEXC_FUTURES_WS_DOMAIN,
+                        &url,
+                        MEXC_HEARTBEAT,
+                        &subscriptions,
+                    )
+                    .await
+                    {
+                        Ok(websocket) => {
                             // Pull initial depth snapshot via REST
                             if let Ok(snapshot) = fetch_depth_snapshot(&symbol_str, scale).await {
                                 snapshot_time = snapshot.time;
@@ -889,119 +839,123 @@ pub fn connect_market_stream(
                         }
                     }
                 }
-                State::Connected(websocket) => {
-                    tokio::select! {
-                        _ = ping_interval.tick() => {
-                            if send_ping(websocket).await.is_err() {
-                                state = State::Disconnected;
-                            }
-                        }
-                        msg = websocket.read_frame() => {
-                            match msg {
-                                Ok(msg) => match msg.opcode {
-                                    OpCode::Text => {
-                                        if let Ok(data) = feed_de(&msg.payload[..], Some(ticker), market_type) {
-                                            match data {
-                                                StreamData::Pong(_) => {}
-                                                StreamData::Subscription(stream_name) => {
-                                                    if stream_name == "depth"
-                                                        && snapshot_time == 0
-                                                        && let Ok(snapshot) = fetch_depth_snapshot(&symbol_str, scale).await
-                                                    {
-                                                        snapshot_time = snapshot.time;
-                                                        orderbook.update(
-                                                            DepthUpdate::Snapshot(snapshot),
-                                                            ticker_info.min_ticksize,
-                                                        );
-                                                    }
-                                                }
-                                                StreamData::Trade(_trade_ticker, deals, _ts) => {
-                                                    for deal in &deals {
-                                                        let price = Price::from_f32(deal.price)
-                                                            .round_to_min_tick(ticker_info.min_ticksize);
-                                                        let qty = ticker_info.shown_qty(
-                                                            deal.qty * contract_size,
-                                                            price,
-                                                            volume_size_unit(),
-                                                        );
-
-                                                        trades_buffer.push(Trade {
-                                                            time: deal.time,
-                                                            is_sell: deal.direction == 2,
-                                                            price,
-                                                            qty,
-                                                        });
-                                                    }
-                                                }
-                                                StreamData::Depth(de_depth, time) => {
-                                                    if time < snapshot_time {
-                                                        continue;
-                                                    }
-                                                    let depth = DepthPayload {
-                                                        last_update_id: de_depth.version,
-                                                        time,
-                                                        bids: de_depth
-                                                            .bids
-                                                            .iter()
-                                                            .map(|x| scale.order(x.price, x.qty))
-                                                            .collect(),
-                                                        asks: de_depth
-                                                            .asks
-                                                            .iter()
-                                                            .map(|x| scale.order(x.price, x.qty))
-                                                            .collect(),
-                                                    };
-
-                                                    orderbook.update(
-                                                        DepthUpdate::Diff(depth),
-                                                        ticker_info.min_ticksize,
-                                                    );
-
-                                                    let _ = output
-                                                        .send(Event::DepthReceived(
-                                                            StreamKind::DepthAndTrades {
-                                                                ticker_info,
-                                                                depth_aggr: StreamTicksize::Client,
-                                                                push_freq,
-                                                            },
-                                                            time,
-                                                            orderbook.depth.clone(),
-                                                            std::mem::take(&mut trades_buffer)
-                                                                .into_boxed_slice(),
-                                                        ))
-                                                        .await;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
+                State::Connected(websocket) => match websocket.next_text().await {
+                    Ok(msg) => {
+                        if let Ok(data) = feed_de(&msg[..], Some(ticker), market_type) {
+                            match data {
+                                StreamData::Pong(_) => {}
+                                StreamData::Subscription(stream_name) => {
+                                    if stream_name == "depth"
+                                        && snapshot_time == 0
+                                        && let Ok(snapshot) =
+                                            fetch_depth_snapshot(&symbol_str, scale).await
+                                    {
+                                        snapshot_time = snapshot.time;
+                                        orderbook.update(
+                                            DepthUpdate::Snapshot(snapshot),
+                                            ticker_info.min_ticksize,
+                                        );
                                     }
-                                    OpCode::Close => {
-                                        let _ = output
-                                            .send(Event::Disconnected(
-                                                exchange,
-                                                "Connection closed".to_string(),
-                                            ))
-                                            .await;
-                                        state = State::Disconnected;
+                                }
+                                StreamData::Trade(_trade_ticker, deals, _ts) => {
+                                    for deal in &deals {
+                                        let price = Price::from_f32(deal.price)
+                                            .round_to_min_tick(ticker_info.min_ticksize);
+                                        let qty = ticker_info.shown_qty(
+                                            ticker_info.stored_from_contracts(deal.qty),
+                                            price,
+                                            volume_size_unit(),
+                                        );
+
+                                        trades_buffer.push(Trade {
+                                            time: deal.time,
+                                            is_sell: deal.direction == 2,
+                                            price,
+                                            qty,
+                                        });
                                     }
-                                    _ => {}
-                                },
-                                Err(e) => {
+                                }
+                                StreamData::Depth(de_depth, time) => {
+                                    if time < snapshot_time {
+                                        continue;
+                                    }
+                                    let depth = DepthPayload {
+                                        last_update_id: de_depth.version,
+                                        time,
+                                        bids: de_depth
+                                            .bids
+                                            .iter()
+                                            .map(|x| scale.order(x.price, x.qty))
+                                            .collect(),
+                                        asks: de_depth
+                                            .asks
+                                            .iter()
+                                            .map(|x| scale.order(x.price, x.qty))
+                                            .collect(),
+                                    };
+
+                                    orderbook
+                                        .update(DepthUpdate::Diff(depth), ticker_info.min_ticksize);
+
                                     let _ = output
-                                        .send(Event::Disconnected(
-                                            exchange,
-                                            format!("Websocket error: {e:?}"),
+                                        .send(Event::DepthReceived(
+                                            StreamKind::DepthAndTrades {
+                                                ticker_info,
+                                                depth_aggr: StreamTicksize::Client,
+                                                push_freq,
+                                            },
+                                            time,
+                                            orderbook.depth.clone(),
+                                            std::mem::take(&mut trades_buffer).into_boxed_slice(),
                                         ))
                                         .await;
-                                    state = State::Disconnected;
                                 }
+                                _ => {}
                             }
                         }
                     }
-                }
+                    Err(e) => {
+                        let _ = output
+                            .send(Event::Disconnected(
+                                exchange,
+                                format!("Websocket error: {e}"),
+                            ))
+                            .await;
+                        state = State::Disconnected;
+                    }
+                },
             }
         }
     })
+}
+
+/// The candle of a message with the stream it belongs to: a ticker may be open in several
+/// timeframes on one connection.
+fn live_kline(
+    streams: &[(TickerInfo, Timeframe)],
+    ticker: Ticker,
+    k: &SonicKline,
+    market_type: MarketKind,
+) -> Option<(StreamKind, Kline)> {
+    let interval = k.interval.as_deref()?;
+    let &(ticker_info, timeframe) = streams.iter().find(|(info, tf)| {
+        info.ticker == ticker && convert_to_mexc_timeframe(*tf, market_type) == Some(interval)
+    })?;
+    let volume = ticker_info.contracts_as_shown(k.contracts, k.close, volume_size_unit());
+    let kline = Kline::new(
+        k.time,
+        k.open,
+        k.high,
+        k.low,
+        k.close,
+        crate::VolumeSplit::Total(f64::from(volume)),
+        ticker_info.min_ticksize,
+    );
+    let stream = StreamKind::Kline {
+        ticker_info,
+        timeframe,
+    };
+    Some((stream, kline))
 }
 
 pub fn connect_kline_stream(
@@ -1011,44 +965,30 @@ pub fn connect_kline_stream(
     stream::channel(100, async move |mut output| {
         let mut state = State::Disconnected;
         let exchange = exchange_from_market_type(market_type);
-        let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
-
-        let ticker_info_map: HashMap<Ticker, TickerInfo> = streams
-            .iter()
-            .map(|(info, _)| (info.ticker, *info))
-            .collect();
-
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(PING_INTERVAL_SECS));
 
         loop {
             match &mut state {
                 State::Disconnected => {
                     let url = format!("wss://{MEXC_FUTURES_WS_DOMAIN}{MEXC_FUTURES_WS_PATH}");
-                    match connect_ws(MEXC_FUTURES_WS_DOMAIN, &url).await {
-                        Ok(mut websocket) => {
-                            for (ticker_info, timeframe) in &streams {
-                                let symbol = ticker_info.ticker.to_full_symbol_and_type().0;
-                                let Some(interval) =
-                                    convert_to_mexc_timeframe(*timeframe, market_type)
-                                else {
-                                    continue;
-                                };
-
-                                let sub_msg = json!({
-                                    "method": "sub.kline",
-                                    "param": {
-                                        "symbol": symbol.to_uppercase(),
-                                        "interval": interval,
-                                    }
-                                });
-
-                                let _ = websocket
-                                    .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                                        sub_msg.to_string().as_bytes(),
-                                    )))
-                                    .await;
-                            }
-
+                    let subscriptions: Vec<String> = streams
+                        .iter()
+                        .filter_map(|(ticker_info, timeframe)| {
+                            let symbol = ticker_info.ticker.to_full_symbol_and_type().0;
+                            let interval = convert_to_mexc_timeframe(*timeframe, market_type)?;
+                            let param =
+                                json!({ "symbol": symbol.to_uppercase(), "interval": interval });
+                            Some(json!({ "method": "sub.kline", "param": param }).to_string())
+                        })
+                        .collect();
+                    match WsConnection::open(
+                        MEXC_FUTURES_WS_DOMAIN,
+                        &url,
+                        MEXC_HEARTBEAT,
+                        &subscriptions,
+                    )
+                    .await
+                    {
+                        Ok(websocket) => {
                             let _ = output.send(Event::Connected(exchange)).await;
                             state = State::Connected(websocket);
                         }
@@ -1060,85 +1000,30 @@ pub fn connect_kline_stream(
                         }
                     }
                 }
-                State::Connected(websocket) => {
-                    tokio::select! {
-                        _ = ping_interval.tick() => {
-                            if send_ping(websocket).await.is_err() {
-                                state = State::Disconnected;
-                            }
-                        }
-                        msg = websocket.read_frame() => {
-                            match msg {
-                                Ok(msg) => match msg.opcode {
-                                    OpCode::Text => {
-                                        if let Ok(StreamData::Kline(ticker, sonic_klines)) =
-                                            feed_de(&msg.payload[..], None, market_type)
-                                            && let Some(&ticker_info) = ticker_info_map.get(&ticker)
-                                        {
-                                            let contract_size = ticker_info
-                                                .effective_contract_size()
-                                                .unwrap_or(1.0);
-
-                                            for k in sonic_klines {
-                                                let vol = k.amount.unwrap_or(0.0);
-                                                let normalized_vol = if size_in_quote_ccy {
-                                                    k.quote_volume.unwrap_or(vol * contract_size * k.close)
-                                                } else {
-                                                    vol * contract_size
-                                                };
-
-                                                let timeframe = streams
-                                                    .iter()
-                                                    .find(|(info, _)| info.ticker == ticker)
-                                                    .map(|(_, tf)| *tf)
-                                                    .unwrap_or(Timeframe::M1);
-
-                                                let kline = Kline::new(
-                                                    k.time,
-                                                    k.open,
-                                                    k.high,
-                                                    k.low,
-                                                    k.close,
-                                                    crate::VolumeSplit::Total(f64::from(normalized_vol)),
-                                                    ticker_info.min_ticksize,
-                                                );
-
-                                                let _ = output
-                                                    .send(Event::KlineReceived(
-                                                        StreamKind::Kline {
-                                                            ticker_info,
-                                                            timeframe,
-                                                        },
-                                                        kline,
-                                                    ))
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                    OpCode::Close => {
-                                        let _ = output
-                                            .send(Event::Disconnected(
-                                                exchange,
-                                                "Connection closed".to_string(),
-                                            ))
-                                            .await;
-                                        state = State::Disconnected;
-                                    }
-                                    _ => {}
-                                },
-                                Err(e) => {
-                                    let _ = output
-                                        .send(Event::Disconnected(
-                                            exchange,
-                                            format!("Websocket error: {e:?}"),
-                                        ))
-                                        .await;
-                                    state = State::Disconnected;
+                State::Connected(websocket) => match websocket.next_text().await {
+                    Ok(msg) => {
+                        if let Ok(StreamData::Kline(ticker, klines)) =
+                            feed_de(&msg[..], None, market_type)
+                        {
+                            for k in &klines {
+                                if let Some((stream, kline)) =
+                                    live_kline(&streams, ticker, k, market_type)
+                                {
+                                    let _ = output.send(Event::KlineReceived(stream, kline)).await;
                                 }
                             }
                         }
                     }
-                }
+                    Err(e) => {
+                        let _ = output
+                            .send(Event::Disconnected(
+                                exchange,
+                                format!("Websocket error: {e}"),
+                            ))
+                            .await;
+                        state = State::Disconnected;
+                    }
+                },
             }
         }
     })
@@ -1320,7 +1205,7 @@ mod tests {
 
     #[test]
     fn test_mexc_feed_de_kline() {
-        let kline_payload = br#"{"channel":"push.kline","symbol":"BTC_USDT","data":{"t":1710000,"o":65000.0,"h":65100.0,"l":64900.0,"c":65050.0,"a":120.0,"interval":"Min1"},"ts":1710000000}"#;
+        let kline_payload = br#"{"channel":"push.kline","symbol":"BTC_USDT","data":{"t":1710000,"o":65000.0,"h":65100.0,"l":64900.0,"c":65050.0,"a":780600.0,"q":120000,"interval":"Min1"},"ts":1710000000}"#;
         let res = feed_de(kline_payload, None, MarketKind::LinearPerps);
         assert!(res.is_ok());
         if let StreamData::Kline(ticker, klines) = res.unwrap() {
@@ -1331,9 +1216,52 @@ mod tests {
             assert_eq!(klines[0].high, 65100.0);
             assert_eq!(klines[0].low, 64900.0);
             assert_eq!(klines[0].close, 65050.0);
+            assert_eq!(klines[0].contracts, 120_000.0);
         } else {
             panic!("Expected StreamData::Kline");
         }
+    }
+
+    fn perp(symbol: &str, exchange: Exchange, contract_size: f32) -> TickerInfo {
+        TickerInfo::new(Ticker::new(symbol, exchange), 0.1, 1.0, Some(contract_size))
+    }
+
+    fn kline_of(payload: &[u8], market: MarketKind) -> (Ticker, SonicKline) {
+        match feed_de(payload, None, market) {
+            Ok(StreamData::Kline(ticker, mut klines)) => (ticker, klines.remove(0)),
+            _ => panic!("Expected StreamData::Kline"),
+        }
+    }
+
+    #[test]
+    fn test_live_candle_goes_to_the_stream_of_its_timeframe() {
+        // Messages of the exchange, 2026-12-29.
+        let hour = br#"{"symbol":"BTC_USDT","data":{"symbol":"BTC_USDT","interval":"Min60","t":1798542000,"o":48300.1,"c":48192.5,"h":48314.5,"l":48143.2,"a":48414356.67477,"q":10038520,"ro":48300.1,"rc":48192.5,"rh":48314.5,"rl":48143.2},"channel":"push.kline","ts":1798543313115}"#;
+        let info = perp("BTC_USDT", Exchange::MexcLinear, 0.0001);
+        let streams = [(info, Timeframe::M1), (info, Timeframe::H1)];
+        let (ticker, k) = kline_of(hour, MarketKind::LinearPerps);
+
+        let (stream, kline) = live_kline(&streams, ticker, &k, MarketKind::LinearPerps).unwrap();
+        assert_eq!(
+            stream,
+            StreamKind::Kline {
+                ticker_info: info,
+                timeframe: Timeframe::H1
+            }
+        );
+        // 10 038 520 contracts of 0.0001 BTC
+        assert!((kline.volume.total() - 1003.852).abs() < 0.01);
+
+        assert!(live_kline(&streams[..1], ticker, &k, MarketKind::LinearPerps).is_none());
+    }
+
+    #[test]
+    fn test_inverse_candle_volume_is_in_usd() {
+        let hour = br#"{"symbol":"BTC_USD","data":{"symbol":"BTC_USD","interval":"Min60","t":1798542000,"o":48237.6,"c":48129.1,"h":48244.5,"l":48098.8,"a":1.8742243308553326,"q":903,"ro":48244.5,"rc":48129.1,"rh":48244.5,"rl":48098.8},"channel":"push.kline","ts":1798543317093}"#;
+        let streams = [(perp("BTC_USD", Exchange::MexcInverse, 100.0), Timeframe::H1)];
+        let (ticker, k) = kline_of(hour, MarketKind::InversePerps);
+        let (_, kline) = live_kline(&streams, ticker, &k, MarketKind::InversePerps).unwrap();
+        assert_eq!(kline.volume.total(), 90_300.0);
     }
 
     #[test]
@@ -1374,8 +1302,8 @@ mod tests {
     #[test]
     fn test_order_book_sizes_are_converted_from_contracts() {
         let base = ContractScale {
-            contract_size: 0.0001,
-            size_in_quote_ccy: false,
+            ticker_info: perp("BTC_USDT", Exchange::MexcLinear, 0.0001),
+            unit: SizeUnit::Base,
         };
         let snapshot = base.orders(&[DeOrder {
             price: 47_008.7,
@@ -1386,10 +1314,16 @@ mod tests {
         assert_eq!(snapshot[0].qty, base.order(47_008.7, 365_713.0).qty);
 
         let quote = ContractScale {
-            size_in_quote_ccy: true,
+            unit: SizeUnit::Quote,
             ..base
         };
         assert!((quote.order(50_000.0, 10_000.0).qty - 50_000.0).abs() < 1.0);
+
+        let inverse = ContractScale {
+            ticker_info: perp("BTC_USD", Exchange::MexcInverse, 100.0),
+            unit: SizeUnit::Quote,
+        };
+        assert_eq!(inverse.order(50_000.0, 3.0).qty, 300.0);
     }
 
     #[test]
