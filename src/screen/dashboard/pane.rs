@@ -1355,7 +1355,10 @@ pub fn ticker_info_for_exchange(
             let sym = format!("{base_asset}-USDT-SWAP");
             let ticker = exchange::Ticker::new(&sym, ex);
             let min_tick = reference.map_or(0.1, |r| r.min_ticksize.into());
-            let contract_size = TickerInfo::default_contract_size(&ticker);
+            // it differs from swap to swap: 0.01 BTC, 1 SOL, 1000 DOGE
+            let contract_size = exchange::known_ticker_info(&ticker)
+                .and_then(|info| info.effective_contract_size())
+                .or_else(|| TickerInfo::default_contract_size(&ticker));
             TickerInfo::new(ticker, min_tick, 1.0, contract_size)
         }
         Exchange::HyperliquidLinear => {

@@ -1421,6 +1421,14 @@ impl Dashboard {
         data: FetchedData,
         stream_type: StreamKind,
     ) -> Task<Message> {
+        // The pane may show another ticker by the time an answer comes.
+        let is_stale = self
+            .get_mut_pane_state_by_uuid(main_window, pane_id)
+            .is_some_and(|pane| !pane.streams.matches_trades(&stream_type));
+        if is_stale {
+            log::warn!("Dropping data of {stream_type:?}: the pane does not show it any more");
+        }
+
         match data {
             FetchedData::Trades { batch, .. } => {
                 let stream_ti = stream_type.ticker_info();
@@ -1434,14 +1442,18 @@ impl Dashboard {
             FetchedData::Klines { data, req_id } => {
                 let mut triggered = Vec::new();
                 if let Some(pane_state) = self.get_mut_pane_state_by_uuid(main_window, pane_id) {
-                    pane_state.status = pane::Status::Ready;
+                    if !is_stale {
+                        pane_state.status = pane::Status::Ready;
+                    }
 
                     if let StreamKind::Kline {
                         timeframe,
                         ticker_info,
                     } = stream_type
                     {
-                        pane_state.insert_hist_klines(req_id, timeframe, ticker_info, &data);
+                        if !is_stale {
+                            pane_state.insert_hist_klines(req_id, timeframe, ticker_info, &data);
+                        }
                         triggered = data::AlertStore::check_offline_klines(
                             &ticker_info.ticker,
                             timeframe,
@@ -1494,6 +1506,7 @@ impl Dashboard {
                     });
                 }
             }
+            _ if is_stale => {}
             FetchedData::OI { data, req_id } => {
                 if let Some(pane_state) = self.get_mut_pane_state_by_uuid(main_window, pane_id) {
                     pane_state.status = pane::Status::Ready;
@@ -1550,6 +1563,18 @@ impl Dashboard {
                 )
             })?;
 
+        let shown = match &pane_state.content {
+            pane::Content::Kline { chart, .. } => chart.as_ref().map(|c| c.ticker_info.ticker),
+            _ => None,
+        };
+        if shown.is_some_and(|ticker| ticker != stream_ti.ticker) {
+            log::warn!(
+                "Dropping stale fetched trades for {:?}, current chart is {shown:?}",
+                stream_ti.ticker
+            );
+            return Ok(());
+        }
+
         match &mut pane_state.status {
             pane::Status::Loading(exchange::fetcher::InfoKind::FetchingTrades(count)) => {
                 *count += trades.len();
@@ -1564,14 +1589,6 @@ impl Dashboard {
         match &mut pane_state.content {
             pane::Content::Kline { chart, .. } => {
                 if let Some(c) = chart {
-                    if c.ticker_info.ticker != stream_ti.ticker {
-                        log::warn!(
-                            "Dropping stale fetched trades for {:?}, current chart is {:?}",
-                            stream_ti.ticker,
-                            c.ticker_info.ticker
-                        );
-                        return Ok(());
-                    }
                     c.insert_fetched_trades_buffered(trades);
                     Ok(())
                 } else {

@@ -1008,3 +1008,59 @@ fn test_a_trade_that_comes_with_two_depth_streams_is_counted_once() {
         assert_eq!(footprint_volume(dashboard.panes.get(pane).unwrap()), 4.0);
     }
 }
+
+#[test]
+fn test_candles_of_the_previous_ticker_do_not_reach_the_new_chart() {
+    let info = |symbol: &str| {
+        let ticker = exchange::Ticker::new(symbol, exchange::adapter::Exchange::BinanceLinear);
+        TickerInfo::new(ticker, 0.01, 0.001, None)
+    };
+    let stream = |symbol: &str| StreamKind::Kline {
+        ticker_info: info(symbol),
+        timeframe: exchange::Timeframe::M15,
+    };
+    let mut state = pane::State::default();
+    state.set_content_and_streams(
+        vec![info("ETHUSDT")],
+        data::layout::pane::ContentKind::CandlestickChart,
+    );
+    let pane_id = state.unique_id();
+    let (panes, pane) = pane_grid::State::new(state);
+    let win_id = window::Id::unique();
+    let mut dashboard = Dashboard {
+        panes,
+        focus: Some((win_id, pane)),
+        last_focused_kline: None,
+        streams: UniqueStreams::default(),
+        popout: HashMap::new(),
+        layout_id: uuid::Uuid::new_v4(),
+    };
+    let volume = exchange::VolumeSplit::Total(1.0);
+    let tick = info("ETHUSDT").min_ticksize;
+    let candle = Kline::new(3_600_000, 120.0, 121.0, 119.0, 120.0, volume, tick);
+
+    let mut answer = |stream, req_id| {
+        let data = FetchedData::Klines {
+            data: vec![candle],
+            req_id,
+        };
+        let _ = dashboard.distribute_fetched_data(win_id, pane_id, data, stream);
+        let pane::Content::Kline { chart: Some(c), .. } =
+            &dashboard.panes.get(pane).unwrap().content
+        else {
+            panic!("no chart");
+        };
+        (c.ticker_info.ticker, c.known_kline(3_600_000).is_some())
+    };
+
+    let eth = info("ETHUSDT").ticker;
+    assert_eq!(answer(stream("SOLUSDT"), None), (eth, false));
+    assert_eq!(
+        answer(stream("SOLUSDT"), Some(uuid::Uuid::new_v4())),
+        (eth, false)
+    );
+    assert_eq!(
+        answer(stream("ETHUSDT"), Some(uuid::Uuid::new_v4())),
+        (eth, true)
+    );
+}

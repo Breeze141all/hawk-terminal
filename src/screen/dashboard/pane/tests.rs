@@ -580,3 +580,14 @@ fn test_half_typed_times_never_end_a_position_before_its_entry() {
         (1_766_695_000_000, 1_766_700_000_000)
     );
 }
+
+#[test]
+fn test_an_aggregated_swap_has_the_contract_size_of_its_exchange() {
+    let swap = Ticker::new("DOGE-USDT-SWAP", Exchange::OkexLinear);
+    exchange::remember_ticker_info([TickerInfo::new(swap, 0.00001, 0.01, Some(1000.0))]);
+
+    let base = mock_ticker_info("DOGEUSDT", Exchange::BinanceLinear);
+    let info = ticker_info_for_exchange("DOGE", Exchange::OkexLinear, Some(&base));
+    assert_eq!(info.ticker, swap);
+    assert_eq!(info.effective_contract_size(), Some(1000.0));
+}

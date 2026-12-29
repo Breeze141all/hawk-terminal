@@ -1,14 +1,14 @@
 use crate::{
     Kline, MarketKind, Price, PushFrequency, Ticker, TickerInfo, TickerStats, Timeframe, Trade,
     adapter::{AdapterError, Event, Exchange, StreamKind, StreamTicksize},
-    connect::{State, connect_ws},
+    connect::{State, WsConnection},
     depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
     is_symbol_supported,
     limiter::HTTP_CLIENT,
     trades::cache::{INTRADAY_MAX_GAP_MS, save_intraday_trades_to_cache_async},
 };
 
-use fastwebsockets::{Frame, OpCode};
+use crate::adapter::ws::PING_FRAME_HEARTBEAT;
 use iced_futures::{
     futures::{SinkExt, Stream},
     stream,
@@ -395,34 +395,11 @@ pub fn connect_market_stream(
         loop {
             match &mut state {
                 State::Disconnected => {
-                    let url = "/";
-                    match connect_ws(WS_DOMAIN, url).await {
-                        Ok(mut ws) => {
-                            let text1 = subscribe_msg.to_string();
-                            let text2 = subscribe_l2_msg.to_string();
-                            if ws
-                                .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                                    text1.as_bytes(),
-                                )))
-                                .await
-                                .is_err()
-                                || ws
-                                    .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                                        text2.as_bytes(),
-                                    )))
-                                    .await
-                                    .is_err()
-                            {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                let _ = output
-                                    .send(Event::Disconnected(
-                                        exchange,
-                                        "Subscribe failed".to_string(),
-                                    ))
-                                    .await;
-                                state = State::Disconnected;
-                                continue;
-                            }
+                    let subscriptions = [subscribe_msg.to_string(), subscribe_l2_msg.to_string()];
+                    match WsConnection::open(WS_DOMAIN, "/", PING_FRAME_HEARTBEAT, &subscriptions)
+                        .await
+                    {
+                        Ok(ws) => {
                             let _ = output.send(Event::Connected(exchange)).await;
                             state = State::Connected(ws);
                         }
@@ -452,95 +429,85 @@ pub fn connect_market_stream(
                                 )).await;
                             }
                         }
-                        frame_res = ws.read_frame() => match frame_res {
-                            Ok(frame) => match frame.opcode {
-                                OpCode::Text => {
-                                    if let Ok(val) = serde_json::from_slice::<Value>(&frame.payload) {
-                                        let channel = val["channel"].as_str().unwrap_or("");
-                                        let events = val["events"].as_array();
+                        frame_res = ws.next_text() => match frame_res {
+                            Ok(frame) => {
+                                if let Ok(val) = serde_json::from_slice::<Value>(&frame) {
+                                    let channel = val["channel"].as_str().unwrap_or("");
+                                    let events = val["events"].as_array();
 
-                                        if (channel == "l2_data" || channel == "level2") && let Some(evs) = events {
-                                            for ev in evs {
-                                                let ev_type = ev["type"].as_str().unwrap_or("");
-                                                if let Some(updates) = ev["updates"].as_array() {
-                                                    let mut bids = Vec::new();
-                                                    let mut asks = Vec::new();
-                                                    let mut latest_time = 0u64;
+                                    if (channel == "l2_data" || channel == "level2") && let Some(evs) = events {
+                                        for ev in evs {
+                                            let ev_type = ev["type"].as_str().unwrap_or("");
+                                            if let Some(updates) = ev["updates"].as_array() {
+                                                let mut bids = Vec::new();
+                                                let mut asks = Vec::new();
+                                                let mut latest_time = 0u64;
 
-                                                    for u in updates {
-                                                        let side = u["side"].as_str().unwrap_or("");
-                                                        let price = u["price_level"]
-                                                            .as_str()
-                                                            .and_then(|s| s.parse::<f32>().ok())
-                                                            .unwrap_or(0.0);
-                                                        let qty = u["new_quantity"]
-                                                            .as_str()
-                                                            .and_then(|s| s.parse::<f32>().ok())
-                                                            .unwrap_or(0.0);
+                                                for u in updates {
+                                                    let side = u["side"].as_str().unwrap_or("");
+                                                    let price = u["price_level"]
+                                                        .as_str()
+                                                        .and_then(|s| s.parse::<f32>().ok())
+                                                        .unwrap_or(0.0);
+                                                    let qty = u["new_quantity"]
+                                                        .as_str()
+                                                        .and_then(|s| s.parse::<f32>().ok())
+                                                        .unwrap_or(0.0);
 
-                                                        if let Some(t_str) = u["event_time"].as_str() {
-                                                            let t = parse_iso_or_epoch(t_str);
-                                                            if t > latest_time {
-                                                                latest_time = t;
-                                                            }
-                                                        }
-
-                                                        let is_bid = side.eq_ignore_ascii_case("bid") || side.eq_ignore_ascii_case("buy");
-                                                        if is_bid {
-                                                            bids.push(DeOrder { price, qty });
-                                                        } else {
-                                                            asks.push(DeOrder { price, qty });
+                                                    if let Some(t_str) = u["event_time"].as_str() {
+                                                        let t = parse_iso_or_epoch(t_str);
+                                                        if t > latest_time {
+                                                            latest_time = t;
                                                         }
                                                     }
 
-                                                    let payload = DepthPayload {
-                                                        last_update_id: 1,
-                                                        time: latest_time,
-                                                        bids,
-                                                        asks,
-                                                    };
-
-                                                    if ev_type == "snapshot" {
-                                                        orderbook.update(DepthUpdate::Snapshot(payload), ticker_info.min_ticksize);
+                                                    let is_bid = side.eq_ignore_ascii_case("bid") || side.eq_ignore_ascii_case("buy");
+                                                    if is_bid {
+                                                        bids.push(DeOrder { price, qty });
                                                     } else {
-                                                        orderbook.update(DepthUpdate::Diff(payload), ticker_info.min_ticksize);
+                                                        asks.push(DeOrder { price, qty });
                                                     }
+                                                }
 
-                                                    let _ = output.send(Event::DepthReceived(
-                                                        StreamKind::DepthAndTrades {
-                                                            ticker_info,
-                                                            depth_aggr: StreamTicksize::Client,
-                                                            push_freq,
-                                                        },
-                                                        latest_time,
-                                                        orderbook.depth.clone(),
-                                                        std::mem::take(&mut trades_buffer).into_boxed_slice(),
-                                                    )).await;
+                                                let payload = DepthPayload {
+                                                    last_update_id: 1,
+                                                    time: latest_time,
+                                                    bids,
+                                                    asks,
+                                                };
+
+                                                if ev_type == "snapshot" {
+                                                    orderbook.update(DepthUpdate::Snapshot(payload), ticker_info.min_ticksize);
+                                                } else {
+                                                    orderbook.update(DepthUpdate::Diff(payload), ticker_info.min_ticksize);
                                                 }
+
+                                                let _ = output.send(Event::DepthReceived(
+                                                    StreamKind::DepthAndTrades {
+                                                        ticker_info,
+                                                        depth_aggr: StreamTicksize::Client,
+                                                        push_freq,
+                                                    },
+                                                    latest_time,
+                                                    orderbook.depth.clone(),
+                                                    std::mem::take(&mut trades_buffer).into_boxed_slice(),
+                                                )).await;
                                             }
-                                        } else if channel == "market_trades" && let Some(evs) = events {
-                                            for ev in evs {
-                                                if let Some(trades_arr) = ev["trades"].as_array() {
-                                                    let trades = trades_arr
-                                                        .iter()
-                                                        .filter_map(|t| parse_trade(t, &ticker_info))
-                                                        .collect();
-                                                    let is_snapshot = ev["type"] == "snapshot";
-                                                    trades_buffer.extend(trade_feed.accept(trades, is_snapshot));
-                                                }
+                                        }
+                                    } else if channel == "market_trades" && let Some(evs) = events {
+                                        for ev in evs {
+                                            if let Some(trades_arr) = ev["trades"].as_array() {
+                                                let trades = trades_arr
+                                                    .iter()
+                                                    .filter_map(|t| parse_trade(t, &ticker_info))
+                                                    .collect();
+                                                let is_snapshot = ev["type"] == "snapshot";
+                                                trades_buffer.extend(trade_feed.accept(trades, is_snapshot));
                                             }
                                         }
                                     }
                                 }
-                                OpCode::Ping => {
-                                    let _ = ws.write_frame(Frame::pong(frame.payload)).await;
-                                }
-                                OpCode::Close => {
-                                    state = State::Disconnected;
-                                    let _ = output.send(Event::Disconnected(exchange, "Connection closed".to_string())).await;
-                                }
-                                _ => {}
-                            },
+                            }
                             Err(e) => {
                                 state = State::Disconnected;
                                 let _ = output.send(Event::Disconnected(exchange, e.to_string())).await;
@@ -619,22 +586,13 @@ fn parse_ws_candle(c: &Value, ticker_info: &TickerInfo) -> Option<Kline> {
     ))
 }
 
-async fn subscribe(
-    ws: &mut fastwebsockets::FragmentCollector<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>,
-    products: &[String],
-    channel: &str,
-) -> Result<(), String> {
-    let message = serde_json::json!({
+fn subscription(products: &[String], channel: &str) -> String {
+    serde_json::json!({
         "type": "subscribe",
         "product_ids": products,
         "channel": channel
     })
-    .to_string();
-    ws.write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-        message.as_bytes(),
-    )))
-    .await
-    .map_err(|e| format!("Subscribing to {channel} failed: {e}"))
+    .to_string()
 }
 
 pub fn connect_kline_stream(
@@ -680,64 +638,43 @@ pub fn connect_kline_stream(
                         }
                     }
 
-                    let connected = async {
-                        let mut ws = connect_ws(WS_DOMAIN, "/")
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        subscribe(&mut ws, &candle_products, "candles").await?;
-                        if !trade_products.is_empty() {
-                            subscribe(&mut ws, &trade_products, "market_trades").await?;
-                        }
-                        Ok::<_, String>(ws)
+                    let mut subscriptions = vec![subscription(&candle_products, "candles")];
+                    if !trade_products.is_empty() {
+                        subscriptions.push(subscription(&trade_products, "market_trades"));
                     }
-                    .await;
-
-                    match connected {
+                    match WsConnection::open(WS_DOMAIN, "/", PING_FRAME_HEARTBEAT, &subscriptions)
+                        .await
+                    {
                         Ok(ws) => {
                             let _ = output.send(Event::Connected(exchange)).await;
                             state = State::Connected(ws);
                         }
-                        Err(reason) => {
+                        Err(e) => {
                             tokio::time::sleep(Duration::from_secs(1)).await;
-                            let _ = output.send(Event::Disconnected(exchange, reason)).await;
+                            let _ = output
+                                .send(Event::Disconnected(exchange, e.to_string()))
+                                .await;
                         }
                     }
                 }
-                State::Connected(ws) => match ws.read_frame().await {
-                    Ok(frame) => match frame.opcode {
-                        OpCode::Text => {
-                            let Ok(message) = serde_json::from_slice::<Value>(&frame.payload)
-                            else {
-                                continue;
-                            };
-                            for event in message["events"].as_array().into_iter().flatten() {
-                                for (product_id, product) in &mut products {
-                                    let ticker_info = product.ticker_info;
-                                    for (timeframe, kline) in product.on_event(event, product_id) {
-                                        let stream = StreamKind::Kline {
-                                            ticker_info,
-                                            timeframe,
-                                        };
-                                        let _ =
-                                            output.send(Event::KlineReceived(stream, kline)).await;
-                                    }
+                State::Connected(ws) => match ws.next_text().await {
+                    Ok(frame) => {
+                        let Ok(message) = serde_json::from_slice::<Value>(&frame) else {
+                            continue;
+                        };
+                        for event in message["events"].as_array().into_iter().flatten() {
+                            for (product_id, product) in &mut products {
+                                let ticker_info = product.ticker_info;
+                                for (timeframe, kline) in product.on_event(event, product_id) {
+                                    let stream = StreamKind::Kline {
+                                        ticker_info,
+                                        timeframe,
+                                    };
+                                    let _ = output.send(Event::KlineReceived(stream, kline)).await;
                                 }
                             }
                         }
-                        OpCode::Ping => {
-                            let _ = ws.write_frame(Frame::pong(frame.payload)).await;
-                        }
-                        OpCode::Close => {
-                            state = State::Disconnected;
-                            let _ = output
-                                .send(Event::Disconnected(
-                                    exchange,
-                                    "Connection closed".to_string(),
-                                ))
-                                .await;
-                        }
-                        _ => {}
-                    },
+                    }
                     Err(e) => {
                         state = State::Disconnected;
                         let _ = output

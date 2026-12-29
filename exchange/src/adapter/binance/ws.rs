@@ -1,15 +1,15 @@
 use super::rest::fetch_depth;
 use super::types::{SonicDepth, StreamData, feed_de, new_depth_cache};
 use super::{exchange_from_market_type, get_contract_size, ws_domain_from_market_type};
+use crate::adapter::ws::PING_FRAME_HEARTBEAT;
 use crate::adapter::{Event, StreamTicksize};
 use crate::{
     Exchange, Kline, MarketKind, Price, PushFrequency, SizeUnit, StreamKind, TickerInfo, Timeframe,
     Trade,
-    connect::{State, connect_ws},
+    connect::{State, WsConnection},
     depth::{DepthUpdate, LocalDepthCache},
     volume_size_unit,
 };
-use fastwebsockets::{Frame, OpCode};
 use iced_futures::{
     futures::{SinkExt, Stream, channel::mpsc},
     stream,
@@ -18,19 +18,16 @@ use iced_futures::{
 enum SingleWsMsg {
     Trade(Trade),
     Depth(SonicDepth),
-    Close(String),
     Error(String),
 }
 
 enum DualWsTradeMsg {
     Trade(Trade),
-    Close(String),
     Error(String),
 }
 
 enum DualWsDepthMsg {
     Depth(SonicDepth),
-    Close(String),
     Error(String),
 }
 
@@ -297,8 +294,8 @@ pub fn connect_market_stream(
                         );
 
                         let (ws_t_res, ws_d_res) = tokio::join!(
-                            connect_ws(domain, &trade_url),
-                            connect_ws(domain, &depth_url)
+                            WsConnection::open(domain, &trade_url, PING_FRAME_HEARTBEAT, &[]),
+                            WsConnection::open(domain, &depth_url, PING_FRAME_HEARTBEAT, &[])
                         );
 
                         match (ws_t_res, ws_d_res) {
@@ -316,62 +313,37 @@ pub fn connect_market_stream(
 
                                         let trade_task = tokio::spawn(async move {
                                             loop {
-                                                match trades_ws.read_frame().await {
-                                                    Ok(msg) => match msg.opcode {
-                                                        OpCode::Text => {
-                                                            if let Ok(StreamData::Trade(de_trade)) =
-                                                                feed_de(&msg.payload[..], market)
-                                                            {
-                                                                let price =
-                                                                    Price::from_f32(de_trade.price)
-                                                                        .round_to_min_tick(
-                                                                            ticker_info
-                                                                                .min_ticksize,
-                                                                        );
-                                                                let qty = contract_size.map_or(
-                                                                    ticker_info.shown_qty(
-                                                                        de_trade.qty,
-                                                                        price,
-                                                                        volume_size_unit(),
-                                                                    ),
-                                                                    |size| de_trade.qty * size,
-                                                                );
+                                                match trades_ws.next_text().await {
+                                                    Ok(msg) => {
+                                                        if let Ok(StreamData::Trade(de_trade)) =
+                                                            feed_de(&msg[..], market)
+                                                        {
+                                                            let price =
+                                                                Price::from_f32(de_trade.price)
+                                                                    .round_to_min_tick(
+                                                                        ticker_info.min_ticksize,
+                                                                    );
+                                                            let qty = ticker_info.shown_qty(
+                                                                de_trade.qty,
+                                                                price,
+                                                                volume_size_unit(),
+                                                            );
 
-                                                                let trade = Trade {
-                                                                    time: de_trade.time,
-                                                                    is_sell: de_trade.is_sell,
-                                                                    price,
-                                                                    qty,
-                                                                };
-                                                                if trade_tx
-                                                                    .send(DualWsTradeMsg::Trade(
-                                                                        trade,
-                                                                    ))
-                                                                    .await
-                                                                    .is_err()
-                                                                {
-                                                                    break;
-                                                                }
+                                                            let trade = Trade {
+                                                                time: de_trade.time,
+                                                                is_sell: de_trade.is_sell,
+                                                                price,
+                                                                qty,
+                                                            };
+                                                            if trade_tx
+                                                                .send(DualWsTradeMsg::Trade(trade))
+                                                                .await
+                                                                .is_err()
+                                                            {
+                                                                break;
                                                             }
                                                         }
-                                                        OpCode::Ping => {
-                                                            let _ = trades_ws
-                                                                .write_frame(Frame::pong(
-                                                                    msg.payload,
-                                                                ))
-                                                                .await;
-                                                        }
-                                                        OpCode::Close => {
-                                                            let _ = trade_tx
-                                                                .send(DualWsTradeMsg::Close(
-                                                                    "Trades connection closed"
-                                                                        .to_string(),
-                                                                ))
-                                                                .await;
-                                                            break;
-                                                        }
-                                                        _ => {}
-                                                    },
+                                                    }
                                                     Err(e) => {
                                                         let _ = trade_tx
                                                             .send(DualWsTradeMsg::Error(
@@ -388,39 +360,20 @@ pub fn connect_market_stream(
 
                                         let depth_task = tokio::spawn(async move {
                                             loop {
-                                                match depth_ws.read_frame().await {
-                                                    Ok(msg) => match msg.opcode {
-                                                        OpCode::Text => {
-                                                            if let Ok(StreamData::Depth(depth_type)) =
-                                                                feed_de(&msg.payload[..], market)
-                                                                && depth_tx
-                                                                    .send(DualWsDepthMsg::Depth(
-                                                                        depth_type,
-                                                                    ))
-                                                                    .await
-                                                                    .is_err()
-                                                            {
-                                                                break;
-                                                            }
-                                                        }
-                                                        OpCode::Ping => {
-                                                            let _ = depth_ws
-                                                                .write_frame(Frame::pong(
-                                                                    msg.payload,
+                                                match depth_ws.next_text().await {
+                                                    Ok(msg) => {
+                                                        if let Ok(StreamData::Depth(depth_type)) =
+                                                            feed_de(&msg[..], market)
+                                                            && depth_tx
+                                                                .send(DualWsDepthMsg::Depth(
+                                                                    depth_type,
                                                                 ))
-                                                                .await;
-                                                        }
-                                                        OpCode::Close => {
-                                                            let _ = depth_tx
-                                                                .send(DualWsDepthMsg::Close(
-                                                                    "Depth connection closed"
-                                                                        .to_string(),
-                                                                ))
-                                                                .await;
+                                                                .await
+                                                                .is_err()
+                                                        {
                                                             break;
                                                         }
-                                                        _ => {}
-                                                    },
+                                                    }
                                                     Err(e) => {
                                                         let _ = depth_tx
                                                             .send(DualWsDepthMsg::Error(
@@ -471,7 +424,9 @@ pub fn connect_market_stream(
                         let streams = format!("{stream_1}/{stream_2}");
                         let url = format!("wss://{domain}/stream?streams={streams}");
 
-                        if let Ok(mut websocket) = connect_ws(domain, &url).await {
+                        if let Ok(mut websocket) =
+                            WsConnection::open(domain, &url, PING_FRAME_HEARTBEAT, &[]).await
+                        {
                             match fetch_depth(&ticker, contract_size).await {
                                 Ok(depth) => {
                                     orderbook.update(
@@ -484,75 +439,52 @@ pub fn connect_market_stream(
 
                                     let task = tokio::spawn(async move {
                                         loop {
-                                            match websocket.read_frame().await {
-                                                Ok(msg) => match msg.opcode {
-                                                    OpCode::Text => {
-                                                        if let Ok(data) =
-                                                            feed_de(&msg.payload[..], market)
-                                                        {
-                                                            match data {
-                                                                StreamData::Trade(de_trade) => {
-                                                                    let price = Price::from_f32(
-                                                                        de_trade.price,
-                                                                    )
-                                                                    .round_to_min_tick(
-                                                                        ticker_info.min_ticksize,
-                                                                    );
-                                                                    let qty = contract_size.map_or(
-                                                                        ticker_info.shown_qty(
-                                                                            de_trade.qty,
-                                                                            price,
-                                                                            volume_size_unit(),
-                                                                        ),
-                                                                        |size| de_trade.qty * size,
-                                                                    );
+                                            match websocket.next_text().await {
+                                                Ok(msg) => {
+                                                    if let Ok(data) = feed_de(&msg[..], market) {
+                                                        match data {
+                                                            StreamData::Trade(de_trade) => {
+                                                                let price =
+                                                                    Price::from_f32(de_trade.price)
+                                                                        .round_to_min_tick(
+                                                                            ticker_info
+                                                                                .min_ticksize,
+                                                                        );
+                                                                let qty = ticker_info.shown_qty(
+                                                                    de_trade.qty,
+                                                                    price,
+                                                                    volume_size_unit(),
+                                                                );
 
-                                                                    let trade = Trade {
-                                                                        time: de_trade.time,
-                                                                        is_sell: de_trade.is_sell,
-                                                                        price,
-                                                                        qty,
-                                                                    };
-                                                                    if tx
-                                                                        .send(SingleWsMsg::Trade(
-                                                                            trade,
-                                                                        ))
-                                                                        .await
-                                                                        .is_err()
-                                                                    {
-                                                                        break;
-                                                                    }
+                                                                let trade = Trade {
+                                                                    time: de_trade.time,
+                                                                    is_sell: de_trade.is_sell,
+                                                                    price,
+                                                                    qty,
+                                                                };
+                                                                if tx
+                                                                    .send(SingleWsMsg::Trade(trade))
+                                                                    .await
+                                                                    .is_err()
+                                                                {
+                                                                    break;
                                                                 }
-                                                                StreamData::Depth(depth_type) => {
-                                                                    if tx
-                                                                        .send(SingleWsMsg::Depth(
-                                                                            depth_type,
-                                                                        ))
-                                                                        .await
-                                                                        .is_err()
-                                                                    {
-                                                                        break;
-                                                                    }
-                                                                }
-                                                                _ => {}
                                                             }
+                                                            StreamData::Depth(depth_type) => {
+                                                                if tx
+                                                                    .send(SingleWsMsg::Depth(
+                                                                        depth_type,
+                                                                    ))
+                                                                    .await
+                                                                    .is_err()
+                                                                {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            _ => {}
                                                         }
                                                     }
-                                                    OpCode::Ping => {
-                                                        let _ = websocket
-                                                            .write_frame(Frame::pong(msg.payload))
-                                                            .await;
-                                                    }
-                                                    OpCode::Close => {
-                                                        let _ = tx
-                                                            .send(SingleWsMsg::Close(
-                                                                "Connection closed".to_string(),
-                                                            ))
-                                                            .await;
-                                                        break;
-                                                    }
-                                                    _ => {}
-                                                },
+                                                }
                                                 Err(e) => {
                                                     let _ = tx
                                                         .send(SingleWsMsg::Error(
@@ -636,11 +568,6 @@ pub fn connect_market_stream(
                                         state = MarketWsState::Disconnected;
                                     }
                                 }
-                                Some(SingleWsMsg::Close(reason)) => {
-                                    task.abort();
-                                    state = MarketWsState::Disconnected;
-                                    let _ = output.send(Event::Disconnected(exchange, reason)).await;
-                                }
                                 Some(SingleWsMsg::Error(err)) => {
                                     task.abort();
                                     state = MarketWsState::Disconnected;
@@ -700,12 +627,6 @@ pub fn connect_market_stream(
                                         )).await;
                                     }
                                 }
-                                Some(DualWsTradeMsg::Close(reason)) => {
-                                    trade_task.abort();
-                                    depth_task.abort();
-                                    state = MarketWsState::Disconnected;
-                                    let _ = output.send(Event::Disconnected(exchange, reason)).await;
-                                }
                                 Some(DualWsTradeMsg::Error(err)) => {
                                     trade_task.abort();
                                     depth_task.abort();
@@ -744,12 +665,6 @@ pub fn connect_market_stream(
                                         depth_task.abort();
                                         state = MarketWsState::Disconnected;
                                     }
-                                }
-                                Some(DualWsDepthMsg::Close(reason)) => {
-                                    trade_task.abort();
-                                    depth_task.abort();
-                                    state = MarketWsState::Disconnected;
-                                    let _ = output.send(Event::Disconnected(exchange, reason)).await;
                                 }
                                 Some(DualWsDepthMsg::Error(err)) => {
                                     trade_task.abort();
@@ -821,7 +736,9 @@ pub fn connect_kline_stream(
                     };
                     let url = format!("wss://{domain}/{path}?streams={stream_str}");
 
-                    if let Ok(websocket) = connect_ws(domain, &url).await {
+                    if let Ok(websocket) =
+                        WsConnection::open(domain, &url, PING_FRAME_HEARTBEAT, &[]).await
+                    {
                         state = State::Connected(websocket);
                         let _ = output.send(Event::Connected(exchange)).await;
                     } else {
@@ -835,75 +752,56 @@ pub fn connect_kline_stream(
                             .await;
                     }
                 }
-                State::Connected(ws) => match ws.read_frame().await {
-                    Ok(msg) => match msg.opcode {
-                        OpCode::Text => {
-                            if let Ok(StreamData::Kline(ticker, de_kline)) =
-                                feed_de(&msg.payload[..], market)
-                            {
-                                let (buy_volume, sell_volume) = {
-                                    let buy_volume = de_kline.taker_buy_base_asset_volume;
-                                    let sell_volume = de_kline.volume - buy_volume;
+                State::Connected(ws) => match ws.next_text().await {
+                    Ok(msg) => {
+                        if let Ok(StreamData::Kline(ticker, de_kline)) = feed_de(&msg[..], market) {
+                            let (buy_volume, sell_volume) = {
+                                let buy_volume = de_kline.taker_buy_base_asset_volume;
+                                let sell_volume = de_kline.volume - buy_volume;
 
-                                    if let Some(c_size) = get_contract_size(&ticker, market) {
-                                        (buy_volume * c_size, sell_volume * c_size)
-                                    } else if size_in_quote_ccy {
-                                        (
-                                            (buy_volume * de_kline.close).round(),
-                                            (sell_volume * de_kline.close).round(),
-                                        )
-                                    } else {
-                                        (buy_volume, sell_volume)
-                                    }
-                                };
-
-                                if let Some((target_ti, tf)) = streams.iter().find(|(ti, tf)| {
-                                    ti.ticker == ticker && tf.to_string() == de_kline.interval
-                                }) {
-                                    let ticker_info = *target_ti;
-                                    let timeframe = *tf;
-
-                                    let kline = Kline::new(
-                                        de_kline.time,
-                                        de_kline.open,
-                                        de_kline.high,
-                                        de_kline.low,
-                                        de_kline.close,
-                                        crate::VolumeSplit::BuySell {
-                                            buy: f64::from(buy_volume),
-                                            sell: f64::from(sell_volume),
-                                        },
-                                        ticker_info.min_ticksize,
-                                    );
-
-                                    let _ = output
-                                        .send(Event::KlineReceived(
-                                            StreamKind::Kline {
-                                                ticker_info,
-                                                timeframe,
-                                            },
-                                            kline,
-                                        ))
-                                        .await;
+                                if let Some(c_size) = get_contract_size(&ticker, market) {
+                                    (buy_volume * c_size, sell_volume * c_size)
+                                } else if size_in_quote_ccy {
+                                    (
+                                        (buy_volume * de_kline.close).round(),
+                                        (sell_volume * de_kline.close).round(),
+                                    )
+                                } else {
+                                    (buy_volume, sell_volume)
                                 }
+                            };
+
+                            if let Some((target_ti, tf)) = streams.iter().find(|(ti, tf)| {
+                                ti.ticker == ticker && tf.to_string() == de_kline.interval
+                            }) {
+                                let ticker_info = *target_ti;
+                                let timeframe = *tf;
+
+                                let kline = Kline::new(
+                                    de_kline.time,
+                                    de_kline.open,
+                                    de_kline.high,
+                                    de_kline.low,
+                                    de_kline.close,
+                                    crate::VolumeSplit::BuySell {
+                                        buy: f64::from(buy_volume),
+                                        sell: f64::from(sell_volume),
+                                    },
+                                    ticker_info.min_ticksize,
+                                );
+
+                                let _ = output
+                                    .send(Event::KlineReceived(
+                                        StreamKind::Kline {
+                                            ticker_info,
+                                            timeframe,
+                                        },
+                                        kline,
+                                    ))
+                                    .await;
                             }
                         }
-                        OpCode::Close => {
-                            state = State::Disconnected;
-                            let _ = output
-                                .send(Event::Disconnected(
-                                    exchange,
-                                    "Connection closed".to_string(),
-                                ))
-                                .await;
-                        }
-                        OpCode::Ping => {
-                            let _ = ws
-                                .write_frame(fastwebsockets::Frame::pong(msg.payload))
-                                .await;
-                        }
-                        _ => {}
-                    },
+                    }
                     Err(e) => {
                         state = State::Disconnected;
                         let _ = output

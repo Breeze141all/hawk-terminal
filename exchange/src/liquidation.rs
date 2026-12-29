@@ -8,11 +8,11 @@
 //! actually executed. Binance throttles the stream to the largest liquidation per symbol per
 //! second, so small ones can be missing there.
 
+use crate::adapter::ws::{BYBIT_HEARTBEAT, PING_FRAME_HEARTBEAT};
 use crate::adapter::{Exchange, MarketKind};
-use crate::connect::connect_ws;
+use crate::connect::WsConnection;
 use crate::{Ticker, TickerInfo};
 
-use fastwebsockets::{Frame, OpCode};
 use iced_futures::{
     futures::{SinkExt, Stream},
     stream,
@@ -20,8 +20,6 @@ use iced_futures::{
 use serde_json::Value;
 
 const BYBIT_WS_DOMAIN: &str = "stream.bybit.com";
-/// Bybit drops idle public connections after 10 minutes; its docs ask for a ping every 20 s.
-const BYBIT_PING_SECS: u64 = 20;
 
 /// One forced liquidation as reported by the exchange.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -182,7 +180,13 @@ pub fn connect_liquidation_stream(ticker_info: TickerInfo) -> impl Stream<Item =
                 (BYBIT_WS_DOMAIN, url, Some(sub))
             };
 
-            let mut ws = match connect_ws(domain, &url).await {
+            let policy = if is_binance {
+                PING_FRAME_HEARTBEAT
+            } else {
+                BYBIT_HEARTBEAT
+            };
+            let subscriptions: Vec<String> = subscribe.into_iter().collect();
+            let mut ws = match WsConnection::open(domain, &url, policy, &subscriptions).await {
                 Ok(ws) => ws,
                 Err(e) => {
                     let _ = output
@@ -194,60 +198,28 @@ pub fn connect_liquidation_stream(ticker_info: TickerInfo) -> impl Stream<Item =
                     continue;
                 }
             };
-            if let Some(sub) = &subscribe
-                && let Err(e) = ws
-                    .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                        sub.as_bytes(),
-                    )))
-                    .await
-            {
-                let _ = output
-                    .send(LiquidationEvent::Disconnected(format!(
-                        "Failed subscribing: {e}"
-                    )))
-                    .await;
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                continue;
-            }
             let _ = output.send(LiquidationEvent::Connected).await;
 
-            let mut ping = tokio::time::interval(tokio::time::Duration::from_secs(BYBIT_PING_SECS));
-            ping.tick().await;
             let reason = loop {
-                tokio::select! {
-                    frame = ws.read_frame() => match frame {
-                        Ok(msg) => match msg.opcode {
-                            OpCode::Text => {
-                                let found = if is_binance {
-                                    parse_binance_force_order(&msg.payload, market, &ticker)
-                                        .into_iter()
-                                        .collect()
-                                } else {
-                                    parse_bybit_all_liquidation(&msg.payload, market)
-                                };
-                                if !found.is_empty()
-                                    && output.send(LiquidationEvent::Received(found)).await.is_err()
-                                {
-                                    return;
-                                }
-                            }
-                            OpCode::Ping => {
-                                let _ = ws.write_frame(Frame::pong(msg.payload)).await;
-                            }
-                            OpCode::Close => break "Connection closed".to_string(),
-                            _ => {}
-                        },
-                        Err(e) => break format!("Read error: {e}"),
-                    },
-                    _ = ping.tick(), if !is_binance => {
-                        let msg = r#"{"op":"ping"}"#;
-                        if let Err(e) = ws
-                            .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(msg.as_bytes())))
-                            .await
+                match ws.next_text().await {
+                    Ok(msg) => {
+                        let found = if is_binance {
+                            parse_binance_force_order(&msg, market, &ticker)
+                                .into_iter()
+                                .collect()
+                        } else {
+                            parse_bybit_all_liquidation(&msg, market)
+                        };
+                        if !found.is_empty()
+                            && output
+                                .send(LiquidationEvent::Received(found))
+                                .await
+                                .is_err()
                         {
-                            break format!("Ping failed: {e}");
+                            return;
                         }
                     }
+                    Err(reason) => break reason,
                 }
             };
             let _ = output.send(LiquidationEvent::Disconnected(reason)).await;

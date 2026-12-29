@@ -70,7 +70,7 @@ pub fn trades_as_shown(
     mut stored: Vec<Trade>,
     unit: SizeUnit,
 ) -> Vec<Trade> {
-    if unit != SizeUnit::Base {
+    if !ticker_info.is_stored_as_shown(unit) {
         for trade in &mut stored {
             trade.qty = ticker_info.shown_qty(trade.qty, trade.price, unit);
         }
@@ -84,7 +84,7 @@ fn trades_to_store<'a>(
     shown: &'a [Trade],
     unit: SizeUnit,
 ) -> Cow<'a, [Trade]> {
-    if unit == SizeUnit::Base {
+    if ticker_info.is_stored_as_shown(unit) {
         return Cow::Borrowed(shown);
     }
     let as_stored = |trade: &Trade| Trade {
@@ -1238,5 +1238,29 @@ mod tests {
         let shown = trades_as_shown(&okx, vec![contracts], SizeUnit::Quote);
         assert_eq!(shown[0].qty, 2500.0);
         assert_eq!(*trades_to_store(&okx, &shown, SizeUnit::Quote), [contracts]);
+    }
+
+    #[test]
+    fn inverse_trades_are_shown_in_usd_and_stored_in_contracts_in_either_mode() {
+        use crate::adapter::Exchange::{BinanceInverse, BybitInverse, MexcInverse, OkexInverse};
+        for (symbol, exchange, contract, usd) in [
+            ("BTCUSD_PERP", BinanceInverse, Some(100.0), 300.0),
+            // metadata saved before sizes were kept in it
+            ("BTCUSD_PERP", BinanceInverse, None, 300.0),
+            ("ETHUSD_PERP", BinanceInverse, None, 30.0),
+            ("BTC-USD-SWAP", OkexInverse, None, 300.0),
+            ("BTC_USD", MexcInverse, Some(100.0), 300.0),
+            ("BTCUSD", BybitInverse, None, 3.0),
+        ] {
+            let ticker = crate::Ticker::new(symbol, exchange);
+            let info = TickerInfo::new(ticker, 0.1, 1.0, contract);
+            let contracts = fill(1, 48_160.0, 3.0);
+            for unit in [SizeUnit::Base, SizeUnit::Quote] {
+                let shown = trades_as_shown(&info, vec![contracts], unit);
+                assert_eq!(shown[0].qty, usd, "{symbol} {unit:?}");
+                assert_eq!(info.contracts_as_shown(3.0, 48_160.0, unit), usd);
+                assert_eq!(*trades_to_store(&info, &shown, unit), [contracts]);
+            }
+        }
     }
 }

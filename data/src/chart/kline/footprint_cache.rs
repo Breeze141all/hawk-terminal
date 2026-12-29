@@ -7,7 +7,6 @@
 //! do not say whose they are; one is taken over only by a chart whose candle volumes it matches.
 
 use super::{KlineDataPoint, load_daily_footprint, read_daily_footprint, save_daily_footprint};
-use exchange::adapter::MarketKind;
 use exchange::util::PriceStep;
 use exchange::{Ticker, Timeframe};
 use std::path::{Path, PathBuf};
@@ -48,7 +47,7 @@ impl FootprintCache {
         timeframe: Timeframe,
         step: PriceStep,
     ) -> Self {
-        let (symbol, market) = ticker.to_full_symbol_and_type();
+        let (symbol, _) = ticker.to_full_symbol_and_type();
         let mut symbol = symbol.to_uppercase();
         if is_aggregate {
             symbol.push_str("-AGG");
@@ -66,7 +65,7 @@ impl FootprintCache {
         Self {
             dir: below(root.join(market_dir)),
             shared_dir: below(root),
-            is_comparable: !is_aggregate && market != MarketKind::InversePerps,
+            is_comparable: !is_aggregate,
             is_file_unit: exchange::volume_size_unit() == exchange::SizeUnit::Base,
             file_prefix: format!("{symbol}-fp-"),
         }
@@ -310,13 +309,20 @@ mod tests {
     }
 
     #[test]
+    fn test_inverse_footprints_in_contracts_are_not_used() {
+        // Up to v0.9.10 they were made of contracts, next to candles in dollars.
+        let base = tempfile::tempdir().unwrap();
+        let inverse = cache(base.path(), "BTCUSD_PERP", Exchange::BinanceInverse);
+        save_daily_footprint(&inverse.path(date()), &day(10.0)).unwrap();
+        assert!(inverse.load(date(), |_| Some(1_000.0)).is_none());
+
+        inverse.save(date(), &day(1_000.0), |_| Some(1_000.0));
+        assert!(inverse.load(date(), |_| Some(1_000.0)).is_some());
+    }
+
+    #[test]
     fn test_volumes_that_cannot_be_compared_are_not_checked() {
         let base = tempfile::tempdir().unwrap();
-        // Inverse contracts: trades in contracts, candles in dollars.
-        let inverse = cache(base.path(), "BTCUSD_PERP", Exchange::BinanceInverse);
-        inverse.save(date(), &day(10.0), |_| Some(1_000.0));
-        assert!(inverse.load(date(), |_| Some(1_000.0)).is_some());
-
         let aggregate = FootprintCache::new(
             base.path(),
             &Ticker::new("BTCUSDT", Exchange::BinanceLinear),

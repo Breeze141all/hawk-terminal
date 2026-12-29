@@ -11,8 +11,7 @@ pub mod util;
 pub use crate::util::{ContractSize, MinQtySize, MinTicksize, Price, PriceStep, UnixMs};
 pub use adapter::{
     Event, Exchange, ExchangeInclusive, ImportCredentials, ImportExchangeKind, ImportTradeSide,
-    ImportedTrade, RawFill, Venue, deduplicate_trades, fetch_exchange_trades,
-    reconstruct_trades_fifo,
+    ImportedTrade, RawFill, Venue, fetch_exchange_trades, reconstruct_trades_fifo,
 };
 use adapter::{MarketKind, StreamKind};
 
@@ -21,10 +20,12 @@ pub mod unit {
     pub use crate::{SizeUnit, volume_size_unit};
 }
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{LazyLock, PoisonError, RwLock};
 use std::{fmt, hash::Hash};
 
 /// Unit for displaying volume/quantity size values.
@@ -40,6 +41,24 @@ pub enum SizeUnit {
     #[default]
     Base = 0,
     Quote = 1,
+}
+
+/// What the exchanges say about their tickers, for code that makes up the ticker of another
+/// exchange and needs more than its name.
+static KNOWN_TICKERS: LazyLock<RwLock<FxHashMap<Ticker, TickerInfo>>> =
+    LazyLock::new(RwLock::default);
+
+/// Keeps the tickers of an exchange for `known_ticker_info`.
+pub fn remember_ticker_info(info: impl IntoIterator<Item = TickerInfo>) {
+    let mut known = KNOWN_TICKERS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    known.extend(info.into_iter().map(|info| (info.ticker, info)));
+}
+
+pub fn known_ticker_info(ticker: &Ticker) -> Option<TickerInfo> {
+    let known = KNOWN_TICKERS.read().unwrap_or_else(PoisonError::into_inner);
+    known.get(ticker).copied()
 }
 
 static SIZE_CALC_UNIT: AtomicU8 = AtomicU8::new(SizeUnit::Base as u8);
@@ -724,7 +743,16 @@ impl TickerInfo {
 
     pub fn default_contract_size(ticker: &Ticker) -> Option<f32> {
         match ticker.exchange {
-            Exchange::OkexLinear | Exchange::OkexInverse => {
+            // USD
+            Exchange::BinanceInverse | Exchange::OkexInverse => {
+                if ticker.to_full_symbol_and_type().0.starts_with("BTC") {
+                    Some(100.0)
+                } else {
+                    Some(10.0)
+                }
+            }
+            // coins; differs from swap to swap, so only a guess
+            Exchange::OkexLinear => {
                 let sym = ticker.display_symbol_and_type().0;
                 if sym.starts_with("BTC") {
                     Some(0.01)
@@ -744,31 +772,65 @@ impl TickerInfo {
             .or_else(|| Self::default_contract_size(&self.ticker))
     }
 
-    /// What one unit of a trade's size on disk is in quote mode.
-    fn quote_factor(&self, price: Price) -> f64 {
-        match self.exchange() {
+    /// Whether sizes come from the exchange and are kept on disk in contracts worth a fixed
+    /// number of USD.
+    fn is_inverse(&self) -> bool {
+        self.market_type() == MarketKind::InversePerps
+    }
+
+    /// What one unit of a trade's size on disk is in the unit sizes are shown in.
+    fn shown_factor(&self, price: Price, unit: SizeUnit) -> f64 {
+        if self.is_inverse() {
+            // always USD; a Bybit contract is 1 USD
+            return f64::from(self.effective_contract_size().unwrap_or(1.0));
+        }
+        match unit {
+            SizeUnit::Base => 1.0,
             // its adapter gives coins in either mode
-            Exchange::CoinbaseSpot => 1.0,
-            // contracts on disk, USD in quote mode
-            Exchange::OkexInverse => f64::from(self.effective_contract_size().unwrap_or(1.0)),
-            _ if self.market_type() == MarketKind::InversePerps => 1.0,
-            _ => price.units as f64 / 10f64.powi(Price::PRICE_SCALE),
+            SizeUnit::Quote if self.exchange() == Exchange::CoinbaseSpot => 1.0,
+            SizeUnit::Quote => price.units as f64 / 10f64.powi(Price::PRICE_SCALE),
         }
     }
 
-    /// The size of a trade in the unit sizes are shown in, from the one kept on disk (coins for
-    /// linear and spot markets). Not rounded, so that `stored_qty` can undo it.
+    /// Whether sizes on disk need no conversion to be shown.
+    pub fn is_stored_as_shown(&self, unit: SizeUnit) -> bool {
+        unit == SizeUnit::Base && !self.is_inverse()
+    }
+
+    /// The size of a trade in the unit sizes are shown in, from the one kept on disk: coins for
+    /// linear and spot markets, contracts for inverse ones, which are always shown in USD. Not
+    /// rounded, so that `stored_qty` can undo it.
     pub fn shown_qty(&self, stored: f32, price: Price, unit: SizeUnit) -> f32 {
-        match unit {
-            SizeUnit::Base => stored,
-            SizeUnit::Quote => (f64::from(stored) * self.quote_factor(price)) as f32,
+        if self.is_stored_as_shown(unit) {
+            return stored;
+        }
+        (f64::from(stored) * self.shown_factor(price, unit)) as f32
+    }
+
+    /// The size to keep on disk from one an exchange gives in contracts.
+    pub fn stored_from_contracts(&self, contracts: f32) -> f32 {
+        if self.is_inverse() {
+            contracts
+        } else {
+            contracts * self.effective_contract_size().unwrap_or(1.0)
+        }
+    }
+
+    /// The size of an order or a candle in the unit sizes are shown in, from one an exchange
+    /// gives in contracts.
+    pub fn contracts_as_shown(&self, contracts: f32, price: f32, unit: SizeUnit) -> f32 {
+        let size = contracts * self.effective_contract_size().unwrap_or(1.0);
+        if unit == SizeUnit::Quote && !self.is_inverse() {
+            size * price
+        } else {
+            size
         }
     }
 
     /// The size to keep on disk, whatever unit sizes are shown in: the inverse of `shown_qty`.
     pub fn stored_qty(&self, shown: f32, price: Price, unit: SizeUnit) -> f32 {
-        let factor = self.quote_factor(price);
-        if unit == SizeUnit::Base || factor <= 0.0 {
+        let factor = self.shown_factor(price, unit);
+        if self.is_stored_as_shown(unit) || factor <= 0.0 {
             return shown;
         }
         let qty = f64::from(shown) / factor;
