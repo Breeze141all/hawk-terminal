@@ -1,6 +1,7 @@
 use super::AdapterError;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -145,7 +146,19 @@ impl Default for ImportCredentials {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// What an exchange says about the position a fill met. A history starts in the middle of
+/// things: without this, the exit of a position opened earlier looks like a new entry.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Closes {
+    #[default]
+    Unknown,
+    /// It has a realized profit, so at least a part of it closed something.
+    Something,
+    /// This much of it closed a position; the rest opened one.
+    Exactly(f64),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RawFill {
     pub symbol: String,
     pub timestamp: u64,
@@ -155,6 +168,13 @@ pub struct RawFill {
     pub fee: f64,
     pub order_id: Option<String>,
     pub trade_id: Option<String>,
+    pub closes: Closes,
+    /// The position it belongs to when longs and shorts are held side by side (hedge mode).
+    pub hedge_side: Option<ImportTradeSide>,
+    /// `size` is in USD and the profit in coins (inverse contracts).
+    pub is_inverse: bool,
+    /// The coin of `fee` when that is neither side of the market, such as BNB.
+    pub fee_coin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -185,12 +205,21 @@ struct OpenLot {
 /// Reconstructs closed trades from raw exchange fills using FIFO matching.
 /// Fills are automatically sorted chronologically (oldest to newest) before processing.
 /// Asymptotic complexity: O(N log N) sorting + O(N) single-pass FIFO matching = O(N log N) time, O(N) space.
+///
+/// Exits of positions opened before the first fill are left out: their entry is not known.
 pub fn reconstruct_trades_fifo(exchange_name: &str, mut fills: Vec<RawFill>) -> Vec<ImportedTrade> {
+    // Most exchanges give the newest first; fills of one millisecond must not swap places.
+    if let (Some(first), Some(last)) = (fills.first(), fills.last())
+        && first.timestamp > last.timestamp
+    {
+        fills.reverse();
+    }
     fills.sort_by_key(|f| f.timestamp);
 
     let mut closed_trades = Vec::new();
-    // Maps ticker -> (current_position_is_buy, deque of lots)
-    let mut inventory: HashMap<String, (bool, VecDeque<OpenLot>)> = HashMap::new();
+    // Maps (ticker, side in hedge mode) -> (current_position_is_buy, deque of lots)
+    type Position = (String, Option<ImportTradeSide>);
+    let mut inventory: HashMap<Position, (bool, VecDeque<OpenLot>)> = HashMap::new();
 
     for fill in fills {
         if fill.price <= 0.0 || fill.size <= 0.0 {
@@ -199,29 +228,29 @@ pub fn reconstruct_trades_fifo(exchange_name: &str, mut fills: Vec<RawFill>) -> 
 
         let symbol = fill.symbol.clone();
         let (is_buy_inv, lots) = inventory
-            .entry(symbol.clone())
+            .entry((symbol.clone(), fill.hedge_side))
             .or_insert_with(|| (fill.is_buy, VecDeque::new()));
 
-        if lots.is_empty() {
-            *is_buy_inv = fill.is_buy;
-            lots.push_back(OpenLot {
-                timestamp: fill.timestamp,
-                price: fill.price,
-                size: fill.size,
-                initial_size: fill.size,
-                fee: fill.fee,
-            });
-            continue;
-        }
+        // How much of the fill may open a position, once `closed` of it met a known one.
+        let opening = |closed: f64| match fill.closes {
+            Closes::Exactly(size) => (fill.size - closed.max(size)).max(0.0),
+            Closes::Something if closed <= 0.0 => 0.0,
+            Closes::Something | Closes::Unknown => fill.size - closed,
+        };
+        let lot = |size: f64| OpenLot {
+            timestamp: fill.timestamp,
+            price: fill.price,
+            size,
+            initial_size: size,
+            fee: fill.fee * (size / fill.size),
+        };
 
-        if *is_buy_inv == fill.is_buy {
-            lots.push_back(OpenLot {
-                timestamp: fill.timestamp,
-                price: fill.price,
-                size: fill.size,
-                initial_size: fill.size,
-                fee: fill.fee,
-            });
+        if lots.is_empty() || *is_buy_inv == fill.is_buy {
+            *is_buy_inv = fill.is_buy;
+            let size = opening(0.0);
+            if size > 1e-9 {
+                lots.push_back(lot(size));
+            }
             continue;
         }
 
@@ -254,7 +283,11 @@ pub fn reconstruct_trades_fifo(exchange_name: &str, mut fills: Vec<RawFill>) -> 
                 0.0
             };
 
-            matched_entry_value += front.price * take_size;
+            matched_entry_value += if fill.is_inverse {
+                take_size / front.price
+            } else {
+                front.price * take_size
+            };
             matched_size_total += take_size;
             matched_entry_fees += entry_fee_portion;
 
@@ -273,16 +306,19 @@ pub fn reconstruct_trades_fifo(exchange_name: &str, mut fills: Vec<RawFill>) -> 
                 0.0
             };
             let total_fee = matched_entry_fees + exit_fee_portion;
-            let avg_entry_price = matched_entry_value / matched_size_total;
+            // Of an inverse position the size is known in USD and wanted in coins. Bought and
+            // sold as coins it makes the same profit in USD, at the price of the exit.
+            let (avg_entry_price, coins) = if fill.is_inverse {
+                (
+                    matched_size_total / matched_entry_value,
+                    matched_entry_value,
+                )
+            } else {
+                (matched_entry_value / matched_size_total, matched_size_total)
+            };
             let exit_price = fill.price;
 
-            let (pnl, pnl_pct) = compute_pnl(
-                side,
-                avg_entry_price,
-                exit_price,
-                matched_size_total,
-                total_fee,
-            );
+            let (pnl, pnl_pct) = compute_pnl(side, avg_entry_price, exit_price, coins, total_fee);
 
             closed_trades.push(ImportedTrade {
                 exchange: exchange_name.to_string(),
@@ -290,7 +326,7 @@ pub fn reconstruct_trades_fifo(exchange_name: &str, mut fills: Vec<RawFill>) -> 
                 side,
                 entry_price: avg_entry_price,
                 exit_price,
-                size: matched_size_total,
+                size: coins,
                 fee: total_fee,
                 pnl,
                 pnl_percent: pnl_pct,
@@ -298,7 +334,7 @@ pub fn reconstruct_trades_fifo(exchange_name: &str, mut fills: Vec<RawFill>) -> 
                 timestamp_close: fill.timestamp,
                 notes: format!(
                     "Imported from {} | Entry: {:.4}, Exit: {:.4}, Size: {:.4}",
-                    exchange_name, avg_entry_price, exit_price, matched_size_total
+                    exchange_name, avg_entry_price, exit_price, coins
                 ),
             });
         }
@@ -306,65 +342,302 @@ pub fn reconstruct_trades_fifo(exchange_name: &str, mut fills: Vec<RawFill>) -> 
         // If the opposing fill had greater size than existing inventory, reverse position
         if remaining_to_close > 1e-9 {
             *is_buy_inv = fill.is_buy;
-            let remaining_fee = if fill.size > 0.0 {
-                fill.fee * (remaining_to_close / fill.size)
-            } else {
-                0.0
-            };
-            lots.push_back(OpenLot {
-                timestamp: fill.timestamp,
-                price: fill.price,
-                size: remaining_to_close,
-                initial_size: remaining_to_close,
-                fee: remaining_fee,
-            });
+            let size = opening(matched_size_total);
+            if size > 1e-9 {
+                lots.push_back(lot(size));
+            }
         }
     }
 
     closed_trades
 }
 
-/// Deduplicates imported trades against existing imported trades in O(M + N) time.
-pub fn deduplicate_trades(
-    existing: &[ImportedTrade],
-    incoming: Vec<ImportedTrade>,
-) -> (Vec<ImportedTrade>, usize) {
-    let mut seen = std::collections::HashSet::new();
+/// A number of a JSON object, which exchanges give as text.
+fn number(item: &Value, key: &str) -> Option<f64> {
+    match &item[key] {
+        Value::String(text) => text.parse().ok(),
+        value => value.as_f64(),
+    }
+}
 
-    for entry in existing {
-        let key = (
-            entry.exchange.to_lowercase(),
-            entry.ticker.to_uppercase(),
-            entry.side,
-            entry.timestamp_open,
-            entry.timestamp_close,
-            (entry.entry_price * 100.0).round() as i64,
-            (entry.size * 10000.0).round() as i64,
-        );
-        seen.insert(key);
+fn millis(item: &Value, key: &str) -> u64 {
+    match &item[key] {
+        Value::String(text) => text.parse().unwrap_or(0),
+        value => value.as_u64().unwrap_or(0),
+    }
+}
+
+/// The base and the quote coin of a symbol such as `BTCUSDT`, `BTC-USDT-SWAP` or `PURR/USDC`.
+fn base_and_quote(symbol: &str) -> Option<(&str, &str)> {
+    if let Some((base, rest)) = symbol.split_once(['-', '/']) {
+        return Some((base, rest.split('-').next().unwrap_or(rest)));
+    }
+    [
+        "FDUSD", "USDT", "USDC", "TUSD", "USD", "EUR", "BTC", "ETH", "BNB",
+    ]
+    .into_iter()
+    .find_map(|quote| Some((symbol.strip_suffix(quote)?, quote)))
+    .filter(|(base, _)| !base.is_empty())
+}
+
+fn is_dollar(coin: &str) -> bool {
+    matches!(coin, "USD" | "USDT" | "USDC" | "FDUSD" | "TUSD" | "BUSD")
+}
+
+impl RawFill {
+    /// Sets the fee, paid in `coin`, in the currency the profit is counted in.
+    fn with_fee(mut self, fee: f64, coin: &str) -> Self {
+        let (base, quote) = base_and_quote(&self.symbol).unwrap_or((&self.symbol, "USD"));
+        if coin.is_empty() || coin == quote || (is_dollar(coin) && is_dollar(quote)) {
+            self.fee = fee;
+        } else if coin == base {
+            self.fee = fee * self.price;
+        } else {
+            self.fee = fee;
+            self.fee_coin = Some(coin.to_string());
+        }
+        self
     }
 
-    let mut deduplicated = Vec::with_capacity(incoming.len());
-    let mut skipped = 0;
+    /// In hedge mode the direction alone tells an entry from an exit.
+    fn with_hedge_side(mut self, side: Option<ImportTradeSide>) -> Self {
+        if let Some(side) = side {
+            let is_entry = self.is_buy == (side == ImportTradeSide::Long);
+            self.hedge_side = Some(side);
+            self.closes = Closes::Exactly(if is_entry { 0.0 } else { self.size });
+        }
+        self
+    }
 
-    for trade in incoming {
-        let key = (
-            trade.exchange.to_lowercase(),
-            trade.ticker.to_uppercase(),
-            trade.side,
-            trade.timestamp_open,
-            trade.timestamp_close,
-            (trade.entry_price * 100.0).round() as i64,
-            (trade.size * 10000.0).round() as i64,
-        );
-        if seen.insert(key) {
-            deduplicated.push(trade);
+    fn is_valid(&self) -> bool {
+        self.price > 0.0 && self.size > 0.0
+    }
+}
+
+fn hedge_side(item: &Value, key: &str) -> Option<ImportTradeSide> {
+    match item[key].as_str()? {
+        "LONG" | "long" => Some(ImportTradeSide::Long),
+        "SHORT" | "short" => Some(ImportTradeSide::Short),
+        _ => None,
+    }
+}
+
+/// Coins cannot be sold short: a spot sale is always the exit of an earlier purchase.
+fn spot_closes(is_buy: bool, size: f64) -> Closes {
+    Closes::Exactly(if is_buy { 0.0 } else { size })
+}
+
+fn realized_closes(item: &Value, key: &str) -> Closes {
+    match number(item, key) {
+        Some(profit) if profit != 0.0 => Closes::Something,
+        _ => Closes::Unknown,
+    }
+}
+
+fn parse_hyperliquid_fill(item: &Value) -> Option<RawFill> {
+    let price = number(item, "px")?;
+    let size = number(item, "sz")?;
+    let is_buy = item["side"].as_str()? == "B";
+    // Signed, before the fill
+    let closes = number(item, "startPosition").map_or(Closes::Unknown, |start| {
+        let is_opposite = (start < 0.0) == is_buy && start != 0.0;
+        Closes::Exactly(if is_opposite {
+            start.abs().min(size)
         } else {
-            skipped += 1;
+            0.0
+        })
+    });
+    let fee = number(item, "fee").unwrap_or(0.0);
+    let fee_token = item["feeToken"].as_str().unwrap_or("USDC");
+    let fill = RawFill {
+        symbol: item["coin"].as_str()?.to_string(),
+        timestamp: millis(item, "time"),
+        is_buy,
+        price,
+        size,
+        // A purchase on spot is charged in the coin bought
+        fee: if fee_token.starts_with("USD") {
+            fee
+        } else {
+            fee * price
+        },
+        trade_id: item["tid"].as_u64().map(|id| id.to_string()),
+        closes,
+        ..RawFill::default()
+    };
+    fill.is_valid().then_some(fill)
+}
+
+fn parse_binance_fill(item: &Value, is_futures: bool) -> Option<RawFill> {
+    let size = number(item, "qty")?;
+    let is_buy = if is_futures {
+        item["side"].as_str()?.eq_ignore_ascii_case("BUY")
+    } else {
+        item["isBuyer"].as_bool()?
+    };
+    let fill = RawFill {
+        symbol: item["symbol"].as_str()?.to_string(),
+        timestamp: millis(item, "time"),
+        is_buy,
+        price: number(item, "price")?,
+        size,
+        trade_id: item["id"].as_i64().map(|id| id.to_string()),
+        closes: if is_futures {
+            realized_closes(item, "realizedPnl")
+        } else {
+            spot_closes(is_buy, size)
+        },
+        ..RawFill::default()
+    }
+    .with_fee(
+        number(item, "commission").unwrap_or(0.0),
+        item["commissionAsset"].as_str().unwrap_or_default(),
+    )
+    .with_hedge_side(hedge_side(item, "positionSide"));
+    fill.is_valid().then_some(fill)
+}
+
+fn parse_bybit_fill(item: &Value, is_spot: bool) -> Option<RawFill> {
+    // The list also has funding payments, with the size of the position as theirs.
+    if matches!(item["execType"].as_str(), Some("Funding" | "Settle")) {
+        return None;
+    }
+    let size = number(item, "execQty")?;
+    let is_buy = item["side"].as_str()?.eq_ignore_ascii_case("Buy");
+    let fill = RawFill {
+        symbol: item["symbol"].as_str()?.to_string(),
+        timestamp: millis(item, "execTime"),
+        is_buy,
+        price: number(item, "execPrice")?,
+        size,
+        trade_id: item["execId"].as_str().map(str::to_string),
+        closes: if is_spot {
+            spot_closes(is_buy, size)
+        } else {
+            number(item, "closedSize").map_or(Closes::Unknown, Closes::Exactly)
+        },
+        ..RawFill::default()
+    }
+    .with_fee(
+        number(item, "execFee").unwrap_or(0.0),
+        item["feeCurrency"].as_str().unwrap_or_default(),
+    );
+    fill.is_valid().then_some(fill)
+}
+
+/// What a contract of an OKX swap is worth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SwapContract {
+    /// In coins, or in USD for an inverse one
+    value: f64,
+    is_inverse: bool,
+}
+
+fn parse_okx_contracts(instruments: &Value) -> HashMap<String, SwapContract> {
+    let contract = |item: &Value| {
+        let contract = SwapContract {
+            value: number(item, "ctVal")? * number(item, "ctMult").unwrap_or(1.0),
+            is_inverse: item["ctType"] == "inverse",
+        };
+        Some((item["instId"].as_str()?.to_string(), contract))
+    };
+    let items = instruments["data"].as_array();
+    items.into_iter().flatten().filter_map(contract).collect()
+}
+
+/// `contracts` are those of the swaps, `None` for spot. OKX gives the size of a swap's fill in
+/// contracts.
+fn parse_okx_fill(
+    item: &Value,
+    contracts: Option<&HashMap<String, SwapContract>>,
+) -> Option<RawFill> {
+    let symbol = item["instId"].as_str()?.to_string();
+    let is_buy = item["side"].as_str()?.eq_ignore_ascii_case("buy");
+    let mut size = number(item, "fillSz")?;
+    let (closes, is_inverse) = match contracts {
+        None => (spot_closes(is_buy, size), false),
+        Some(contracts) => {
+            let Some(contract) = contracts.get(&symbol) else {
+                log::warn!("OKX import: the contract size of {symbol} is not known, fill skipped");
+                return None;
+            };
+            size *= contract.value;
+            (realized_closes(item, "fillPnl"), contract.is_inverse)
+        }
+    };
+    let fill = RawFill {
+        symbol,
+        timestamp: millis(item, "ts"),
+        is_buy,
+        price: number(item, "fillPx")?,
+        size,
+        trade_id: item["tradeId"].as_str().map(str::to_string),
+        closes,
+        is_inverse,
+        ..RawFill::default()
+    }
+    // Negative when charged, positive for a rebate
+    .with_fee(
+        -number(item, "fee").unwrap_or(0.0),
+        item["feeCcy"].as_str().unwrap_or_default(),
+    )
+    .with_hedge_side(hedge_side(item, "posSide"));
+    fill.is_valid().then_some(fill)
+}
+
+/// Turns the fees paid in a third coin into dollars. `prices` are the daily opens of the coins,
+/// oldest first; a fee without a price is not counted.
+fn value_fees(fills: &mut [RawFill], prices: &HashMap<String, Vec<(u64, f64)>>) {
+    for fill in fills {
+        let Some(coin) = fill.fee_coin.take() else {
+            continue;
+        };
+        let is_in_dollars = base_and_quote(&fill.symbol).is_none_or(|(_, quote)| is_dollar(quote));
+        let price = prices
+            .get(&coin)
+            .filter(|_| is_in_dollars)
+            .and_then(|days| days.iter().rev().find(|(day, _)| *day <= fill.timestamp));
+        fill.fee = match price {
+            Some((_, price)) => fill.fee * price,
+            None => {
+                log::warn!("Import: a fee in {coin} on {} is not counted", fill.symbol);
+                0.0
+            }
+        };
+    }
+}
+
+/// Daily prices of the coins fees were paid in, from Binance.
+async fn fetch_fee_coin_prices(fills: &[RawFill]) -> HashMap<String, Vec<(u64, f64)>> {
+    const DAY_MS: u64 = 86_400_000;
+    let mut since: HashMap<&str, u64> = HashMap::new();
+    for fill in fills {
+        if let Some(coin) = fill.fee_coin.as_deref() {
+            let first = since.entry(coin).or_insert(fill.timestamp);
+            *first = fill.timestamp.min(*first);
         }
     }
 
-    (deduplicated, skipped)
+    let mut prices = HashMap::new();
+    for (coin, first) in since {
+        let url = format!(
+            "https://api.binance.com/api/v3/klines?symbol={coin}USDT&interval=1d&limit=1000&startTime={}",
+            first / DAY_MS * DAY_MS
+        );
+        let rows: Result<Vec<Value>, _> = async {
+            let response = crate::limiter::HTTP_CLIENT.get(&url).send().await?;
+            response.error_for_status()?.json().await
+        }
+        .await;
+        match rows {
+            Ok(rows) => {
+                let day = |row: &Value| Some((row[0].as_u64()?, row[1].as_str()?.parse().ok()?));
+                prices.insert(coin.to_string(), rows.iter().filter_map(day).collect());
+            }
+            Err(e) => log::warn!("Import: no price of {coin} for fees: {e}"),
+        }
+    }
+    prices
 }
 
 fn sign_hmac_sha256_hex(secret: &str, message: &str) -> String {
@@ -415,54 +688,19 @@ pub async fn fetch_exchange_trades(
                 )));
             }
 
-            let fills_json: serde_json::Value =
-                resp.json().await.map_err(AdapterError::FetchError)?;
+            let fills_json: Value = resp.json().await.map_err(AdapterError::FetchError)?;
             let fills_array = fills_json.as_array().ok_or_else(|| {
                 AdapterError::ParseError(
                     "Expected JSON array of userFills from Hyperliquid".to_string(),
                 )
             })?;
 
-            let mut raw_fills = Vec::new();
-            for item in fills_array {
-                let coin = item["coin"].as_str().unwrap_or("UNKNOWN").to_string();
-                if let Some(ref sym) = creds.symbol
-                    && !sym.trim().is_empty()
-                    && !coin.eq_ignore_ascii_case(sym.trim())
-                {
-                    continue;
-                }
-
-                let px = item["px"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let sz = item["sz"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let side_str = item["side"].as_str().unwrap_or("B");
-                let is_buy = side_str == "B";
-                let time = item["time"].as_u64().unwrap_or(0);
-                let fee = item["fee"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let tid = item["tid"].as_u64().map(|id| id.to_string());
-
-                if px > 0.0 && sz > 0.0 {
-                    raw_fills.push(RawFill {
-                        symbol: coin,
-                        timestamp: time,
-                        is_buy,
-                        price: px,
-                        size: sz,
-                        fee,
-                        order_id: None,
-                        trade_id: tid,
-                    });
-                }
-            }
+            let wanted = creds.symbol.as_deref().map(str::trim).unwrap_or_default();
+            let raw_fills = fills_array
+                .iter()
+                .filter_map(parse_hyperliquid_fill)
+                .filter(|fill| wanted.is_empty() || fill.symbol.eq_ignore_ascii_case(wanted))
+                .collect();
 
             Ok(reconstruct_trades_fifo(
                 creds.exchange.exchange_name(),
@@ -515,51 +753,17 @@ pub async fn fetch_exchange_trades(
                 )));
             }
 
-            let fills_json: serde_json::Value =
-                resp.json().await.map_err(AdapterError::FetchError)?;
+            let fills_json: Value = resp.json().await.map_err(AdapterError::FetchError)?;
             let fills_array = fills_json.as_array().ok_or_else(|| {
                 AdapterError::ParseError("Expected JSON array of trades from Binance".to_string())
             })?;
 
-            let mut raw_fills = Vec::new();
-            for item in fills_array {
-                let sym = item["symbol"].as_str().unwrap_or(&symbol).to_string();
-                let px = item["price"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let qty = item["qty"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let is_buy = if is_futures {
-                    item["side"]
-                        .as_str()
-                        .map(|s| s.eq_ignore_ascii_case("BUY"))
-                        .unwrap_or(true)
-                } else {
-                    item["isBuyer"].as_bool().unwrap_or(true)
-                };
-                let time = item["time"].as_u64().unwrap_or(0);
-                let fee = item["commission"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let tid = item["id"].as_i64().map(|id| id.to_string());
-
-                if px > 0.0 && qty > 0.0 {
-                    raw_fills.push(RawFill {
-                        symbol: sym,
-                        timestamp: time,
-                        is_buy,
-                        price: px,
-                        size: qty,
-                        fee,
-                        order_id: None,
-                        trade_id: tid,
-                    });
-                }
-            }
+            let mut raw_fills: Vec<RawFill> = fills_array
+                .iter()
+                .filter_map(|item| parse_binance_fill(item, is_futures))
+                .collect();
+            let prices = fetch_fee_coin_prices(&raw_fills).await;
+            value_fees(&mut raw_fills, &prices);
 
             Ok(reconstruct_trades_fifo(
                 creds.exchange.exchange_name(),
@@ -613,48 +817,18 @@ pub async fn fetch_exchange_trades(
                 )));
             }
 
-            let data_json: serde_json::Value =
-                resp.json().await.map_err(AdapterError::FetchError)?;
+            let data_json: Value = resp.json().await.map_err(AdapterError::FetchError)?;
             let list = data_json["result"]["list"].as_array().ok_or_else(|| {
                 AdapterError::ParseError("Expected result.list array from Bybit".to_string())
             })?;
 
-            let mut raw_fills = Vec::new();
-            for item in list {
-                let sym = item["symbol"].as_str().unwrap_or("UNKNOWN").to_string();
-                let px = item["execPrice"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let sz = item["execQty"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let side_str = item["side"].as_str().unwrap_or("Buy");
-                let is_buy = side_str.eq_ignore_ascii_case("Buy");
-                let time = item["execTime"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let fee = item["execFee"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let tid = item["execId"].as_str().map(|s| s.to_string());
-
-                if px > 0.0 && sz > 0.0 {
-                    raw_fills.push(RawFill {
-                        symbol: sym,
-                        timestamp: time,
-                        is_buy,
-                        price: px,
-                        size: sz,
-                        fee,
-                        order_id: None,
-                        trade_id: tid,
-                    });
-                }
-            }
+            let is_spot = creds.exchange == ImportExchangeKind::BybitSpot;
+            let mut raw_fills: Vec<RawFill> = list
+                .iter()
+                .filter_map(|item| parse_bybit_fill(item, is_spot))
+                .collect();
+            let prices = fetch_fee_coin_prices(&raw_fills).await;
+            value_fees(&mut raw_fills, &prices);
 
             Ok(reconstruct_trades_fifo(
                 creds.exchange.exchange_name(),
@@ -712,49 +886,36 @@ pub async fn fetch_exchange_trades(
                 )));
             }
 
-            let data_json: serde_json::Value =
-                resp.json().await.map_err(AdapterError::FetchError)?;
+            let data_json: Value = resp.json().await.map_err(AdapterError::FetchError)?;
             let list = data_json["data"].as_array().ok_or_else(|| {
                 AdapterError::ParseError("Expected data array from OKX".to_string())
             })?;
 
-            let mut raw_fills = Vec::new();
-            for item in list {
-                let sym = item["instId"].as_str().unwrap_or("UNKNOWN").to_string();
-                let px = item["fillPx"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let sz = item["fillSz"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                let side_str = item["side"].as_str().unwrap_or("buy");
-                let is_buy = side_str.eq_ignore_ascii_case("buy");
-                let time = item["ts"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let fee = item["fee"]
-                    .as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .map(|f| f.abs())
-                    .unwrap_or(0.0);
-                let tid = item["fillId"].as_str().map(|s| s.to_string());
-
-                if px > 0.0 && sz > 0.0 {
-                    raw_fills.push(RawFill {
-                        symbol: sym,
-                        timestamp: time,
-                        is_buy,
-                        price: px,
-                        size: sz,
-                        fee,
-                        order_id: None,
-                        trade_id: tid,
-                    });
+            let contracts = if creds.exchange == ImportExchangeKind::OkexSwap {
+                let instruments: Value = client
+                    .get("https://www.okx.com/api/v5/public/instruments?instType=SWAP")
+                    .send()
+                    .await
+                    .map_err(AdapterError::FetchError)?
+                    .json()
+                    .await
+                    .map_err(AdapterError::FetchError)?;
+                let contracts = parse_okx_contracts(&instruments);
+                if contracts.is_empty() {
+                    return Err(AdapterError::ParseError(
+                        "OKX gave no contract sizes".to_string(),
+                    ));
                 }
-            }
+                Some(contracts)
+            } else {
+                None
+            };
+            let mut raw_fills: Vec<RawFill> = list
+                .iter()
+                .filter_map(|item| parse_okx_fill(item, contracts.as_ref()))
+                .collect();
+            let prices = fetch_fee_coin_prices(&raw_fills).await;
+            value_fees(&mut raw_fills, &prices);
 
             Ok(reconstruct_trades_fifo(
                 creds.exchange.exchange_name(),
@@ -798,6 +959,7 @@ mod tests {
                 fee: 10.0,
                 order_id: None,
                 trade_id: None,
+                ..RawFill::default()
             },
             RawFill {
                 symbol: "BTCUSDT".to_string(),
@@ -808,6 +970,7 @@ mod tests {
                 fee: 11.0,
                 order_id: None,
                 trade_id: None,
+                ..RawFill::default()
             },
         ];
 
@@ -836,6 +999,7 @@ mod tests {
                 fee: 2.0,
                 order_id: None,
                 trade_id: None,
+                ..RawFill::default()
             },
             RawFill {
                 symbol: "ETHUSDT".to_string(),
@@ -846,6 +1010,7 @@ mod tests {
                 fee: 3.0,
                 order_id: None,
                 trade_id: None,
+                ..RawFill::default()
             },
             RawFill {
                 symbol: "ETHUSDT".to_string(),
@@ -856,6 +1021,7 @@ mod tests {
                 fee: 4.5,
                 order_id: None,
                 trade_id: None,
+                ..RawFill::default()
             },
         ];
 
@@ -884,6 +1050,7 @@ mod tests {
                 fee: 1.0,
                 order_id: None,
                 trade_id: None,
+                ..RawFill::default()
             },
             RawFill {
                 symbol: "BTCUSDT".to_string(),
@@ -894,6 +1061,7 @@ mod tests {
                 fee: 2.0,
                 order_id: None,
                 trade_id: None,
+                ..RawFill::default()
             },
             RawFill {
                 symbol: "BTCUSDT".to_string(),
@@ -904,6 +1072,7 @@ mod tests {
                 fee: 1.0,
                 order_id: None,
                 trade_id: None,
+                ..RawFill::default()
             },
         ];
 
@@ -928,47 +1097,6 @@ mod tests {
     }
 
     #[test]
-    fn test_deduplicate_trades() {
-        let incoming = vec![
-            ImportedTrade {
-                exchange: "Binance Linear".to_string(),
-                ticker: "BTCUSDT".to_string(),
-                side: ImportTradeSide::Long,
-                entry_price: 50000.0,
-                exit_price: 55000.0,
-                size: 1.0,
-                fee: 10.0,
-                pnl: 4990.0,
-                pnl_percent: 10.0,
-                timestamp_open: 1000,
-                timestamp_close: 2000,
-                notes: "".to_string(),
-            },
-            ImportedTrade {
-                exchange: "Binance Linear".to_string(),
-                ticker: "ETHUSDT".to_string(),
-                side: ImportTradeSide::Short,
-                entry_price: 3000.0,
-                exit_price: 2800.0,
-                size: 5.0,
-                fee: 5.0,
-                pnl: 995.0,
-                pnl_percent: 6.6,
-                timestamp_open: 1500,
-                timestamp_close: 2500,
-                notes: "".to_string(),
-            },
-        ];
-
-        let existing = vec![incoming[0].clone()];
-
-        let (deduped, skipped) = deduplicate_trades(&existing, incoming);
-        assert_eq!(skipped, 1);
-        assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0].ticker, "ETHUSDT");
-    }
-
-    #[test]
     fn test_import_credentials_debug_redacted_and_drop_clean() {
         let creds = ImportCredentials {
             exchange: ImportExchangeKind::BinanceFutures,
@@ -984,5 +1112,204 @@ mod tests {
         assert!(!dbg.contains("passphrase-999"));
         assert!(dbg.contains("<redacted>"));
         drop(creds);
+    }
+
+    fn fifo(fills: Vec<RawFill>) -> Vec<ImportedTrade> {
+        reconstruct_trades_fifo("Test", fills)
+    }
+
+    fn okx_contracts() -> HashMap<String, SwapContract> {
+        parse_okx_contracts(&serde_json::json!({ "code": "0", "data": [
+            { "instId": "BTC-USDT-SWAP", "ctVal": "0.01", "ctMult": "1", "ctType": "linear" },
+            { "instId": "BTC-USD-SWAP", "ctVal": "100", "ctMult": "1", "ctType": "inverse" },
+        ]}))
+    }
+
+    fn okx_fill(
+        symbol: &str,
+        side: &str,
+        price: &str,
+        pnl: &str,
+        fee: [&str; 2],
+        ts: &str,
+    ) -> Value {
+        serde_json::json!({
+            "instId": symbol, "side": side, "posSide": "net", "fillSz": "2", "fillPx": price,
+            "fillPnl": pnl, "fee": fee[0], "feeCcy": fee[1], "ts": ts, "tradeId": "1"
+        })
+    }
+
+    #[test]
+    fn test_okx_contracts_are_turned_into_coins() {
+        let contracts = okx_contracts();
+        let usdt = "BTC-USDT-SWAP";
+        let fills = [
+            okx_fill(usdt, "buy", "50000", "0", ["-0.5", "USDT"], "1"),
+            okx_fill(usdt, "sell", "51000", "20", ["0.1", "USDT"], "2"),
+        ];
+        let parse = |f| parse_okx_fill(f, Some(&contracts)).unwrap();
+        let trades = fifo(fills.iter().map(parse).collect());
+        assert_eq!(trades.len(), 1);
+        // 2 contracts of 0.01 BTC; a rebate lowers the fee
+        assert!((trades[0].size - 0.02).abs() < 1e-12);
+        assert!((trades[0].fee - 0.4).abs() < 1e-9);
+        assert!((trades[0].pnl - 19.6).abs() < 1e-9);
+
+        let unknown = okx_fill("OLD-USDT-SWAP", "buy", "1", "0", ["0", "USDT"], "1");
+        assert!(parse_okx_fill(&unknown, Some(&contracts)).is_none());
+    }
+
+    #[test]
+    fn test_an_inverse_swap_makes_its_profit_in_coins() {
+        let contracts = okx_contracts();
+        let usd = "BTC-USD-SWAP";
+        let fills = [
+            okx_fill(usd, "buy", "40000", "0", ["-0.00001", "BTC"], "1"),
+            okx_fill(usd, "sell", "50000", "0.001", ["0", "BTC"], "2"),
+        ];
+        let parse = |f| parse_okx_fill(f, Some(&contracts)).unwrap();
+        let trades = fifo(fills.iter().map(parse).collect());
+        // 200 USD x (1/40000 - 1/50000) = 0.001 BTC, 50 USD at the exit, less 0.4 of the fee
+        assert!((trades[0].pnl - 49.6).abs() < 1e-9, "{:?}", trades[0]);
+        assert!((trades[0].size - 0.005).abs() < 1e-12);
+        assert!((trades[0].entry_price - 40_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_bybit_funding_is_not_a_trade() {
+        let exec = |kind: &str, side: &str, closed: &str, ts: &str| {
+            serde_json::json!({
+                "symbol": "BTCUSDT", "execType": kind, "side": side, "execPrice": "50000",
+                "execQty": "1", "closedSize": closed, "execFee": "1", "feeCurrency": "",
+                "execTime": ts, "execId": "x"
+            })
+        };
+        let list = [
+            exec("Trade", "Buy", "0", "1"),
+            exec("Funding", "Sell", "0", "2"),
+            exec("Trade", "Sell", "1", "3"),
+        ];
+        let trades = fifo(
+            list.iter()
+                .filter_map(|x| parse_bybit_fill(x, false))
+                .collect(),
+        );
+        assert_eq!(trades.len(), 1);
+        assert_eq!(
+            (trades[0].timestamp_open, trades[0].timestamp_close),
+            (1, 3)
+        );
+    }
+
+    #[test]
+    fn test_exit_of_an_older_position_does_not_turn_the_next_trades_over() {
+        // Held before the history: 3. It is sold, then 1 is bought and sold with a profit.
+        let fill = |is_buy, price, size, start: f64, time| {
+            parse_hyperliquid_fill(&serde_json::json!({
+                "coin": "ETH", "px": format!("{price}"), "sz": format!("{size}"),
+                "side": if is_buy { "B" } else { "A" }, "time": time, "fee": "0",
+                "feeToken": "USDC", "startPosition": format!("{start}"), "tid": time
+            }))
+            .unwrap()
+        };
+        let trades = fifo(vec![
+            fill(false, 2000.0, 3.0, 3.0, 1),
+            fill(true, 1900.0, 1.0, 0.0, 2),
+            fill(false, 1950.0, 1.0, 1.0, 3),
+            // sells 2 with 1 held: closes 1 and opens a short of 1
+            fill(true, 1900.0, 1.0, 0.0, 4),
+            fill(false, 1950.0, 2.0, 1.0, 5),
+            fill(true, 1900.0, 1.0, -1.0, 6),
+        ]);
+        let sides: Vec<_> = trades.iter().map(|t| (t.side, t.pnl)).collect();
+        assert_eq!(
+            sides,
+            [
+                (ImportTradeSide::Long, 50.0),
+                (ImportTradeSide::Long, 50.0),
+                (ImportTradeSide::Short, 50.0)
+            ]
+        );
+    }
+
+    fn binance_futures(side: &str, position: &str, price: &str, pnl: &str, time: u64) -> RawFill {
+        let item = serde_json::json!({
+            "symbol": "BTCUSDT", "side": side, "positionSide": position, "price": price,
+            "qty": "1", "realizedPnl": pnl, "commission": "0", "commissionAsset": "USDT",
+            "time": time, "id": time
+        });
+        parse_binance_fill(&item, true).unwrap()
+    }
+
+    #[test]
+    fn test_binance_exit_of_an_older_position_is_seen_by_its_profit() {
+        let trades = fifo(vec![
+            binance_futures("SELL", "BOTH", "50000", "120", 1),
+            binance_futures("BUY", "BOTH", "49000", "0", 2),
+            binance_futures("SELL", "BOTH", "49500", "500", 3),
+        ]);
+        assert_eq!(trades.len(), 1);
+        assert_eq!(
+            (trades[0].side, trades[0].pnl),
+            (ImportTradeSide::Long, 500.0)
+        );
+    }
+
+    #[test]
+    fn test_hedge_mode_keeps_long_and_short_apart() {
+        let trades = fifo(vec![
+            binance_futures("BUY", "LONG", "50000", "0", 1),
+            binance_futures("SELL", "SHORT", "50000", "0", 2),
+            binance_futures("SELL", "LONG", "51000", "1000", 3),
+            binance_futures("BUY", "SHORT", "49000", "1000", 4),
+        ]);
+        let result: Vec<_> = trades.iter().map(|t| (t.side, t.pnl)).collect();
+        assert_eq!(
+            result,
+            [
+                (ImportTradeSide::Long, 1000.0),
+                (ImportTradeSide::Short, 1000.0)
+            ]
+        );
+    }
+
+    fn binance_spot(is_buyer: bool, price: &str, fee: [&str; 2], time: u64) -> RawFill {
+        let item = serde_json::json!({
+            "symbol": "BTCUSDT", "isBuyer": is_buyer, "price": price, "qty": "1",
+            "commission": fee[0], "commissionAsset": fee[1], "time": time, "id": time
+        });
+        parse_binance_fill(&item, false).unwrap()
+    }
+
+    #[test]
+    fn test_a_spot_sale_opens_nothing() {
+        let trades = fifo(vec![
+            binance_spot(false, "50000", ["0", "USDT"], 1),
+            binance_spot(true, "49000", ["0", "USDT"], 2),
+        ]);
+        assert!(trades.is_empty(), "{trades:?}");
+    }
+
+    #[test]
+    fn test_fees_in_coins_are_counted_in_dollars() {
+        const DAY: u64 = 86_400_000;
+        let mut fills = vec![
+            binance_spot(true, "50000", ["0.001", "BTC"], DAY + 5),
+            binance_spot(false, "50000", ["0.1", "BNB"], 2 * DAY + 5),
+            binance_spot(false, "50000", ["7", "XYZ"], 2 * DAY + 5),
+        ];
+        let bnb = vec![(DAY, 600.0), (2 * DAY, 700.0), (3 * DAY, 800.0)];
+        value_fees(&mut fills, &HashMap::from([("BNB".to_string(), bnb)]));
+        let fees: Vec<f64> = fills.iter().map(|f| f.fee).collect();
+        assert_eq!(fees, [50.0, 70.0, 0.0]);
+    }
+
+    #[test]
+    fn test_symbols_are_split_into_coins() {
+        assert_eq!(base_and_quote("BNBUSDT"), Some(("BNB", "USDT")));
+        assert_eq!(base_and_quote("ETHBTC"), Some(("ETH", "BTC")));
+        assert_eq!(base_and_quote("BTC-USD-SWAP"), Some(("BTC", "USD")));
+        assert_eq!(base_and_quote("PURR/USDC"), Some(("PURR", "USDC")));
+        assert_eq!(base_and_quote("BTC"), None);
     }
 }

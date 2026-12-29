@@ -434,43 +434,39 @@ impl From<exchange::ImportedTrade> for JournalEntry {
     }
 }
 
-/// Deduplicates imported trades against existing journal entries in O(M + N) time,
-/// merges non-duplicate entries into the journal, sorts by timestamp_open descending,
-/// and returns the count of new entries added.
+/// What tells one imported trade from another. Prices and sizes with nine digits: enough for the
+/// cheapest coins, and not upset by the last bit of a number read back from JSON.
+fn import_key(entry: &JournalEntry) -> impl Eq + std::hash::Hash + use<> {
+    (
+        entry.exchange.to_lowercase(),
+        entry.ticker.to_uppercase(),
+        entry.side,
+        entry.timestamp_open,
+        entry.timestamp_close.unwrap_or(0),
+        format!("{:.8e} {:.8e}", entry.entry_price, entry.size),
+    )
+}
+
+/// Adds the imported trades the journal does not have yet, sorts it by timestamp_open
+/// descending, and returns how many were added.
+///
+/// An order is often filled in equal parts within a millisecond, so of trades that look the same
+/// the journal gets as many as were imported.
 pub fn deduplicate_and_merge_imported_trades(
     existing: &mut Vec<JournalEntry>,
     imported: Vec<exchange::ImportedTrade>,
 ) -> usize {
-    let mut seen = std::collections::HashSet::new();
-
+    let mut known = std::collections::HashMap::new();
     for entry in existing.iter() {
-        let key = (
-            entry.exchange.to_lowercase(),
-            entry.ticker.to_uppercase(),
-            entry.side,
-            entry.timestamp_open,
-            entry.timestamp_close.unwrap_or(0),
-            (entry.entry_price * 100.0).round() as i64,
-            (entry.size * 10000.0).round() as i64,
-        );
-        seen.insert(key);
+        *known.entry(import_key(entry)).or_insert(0_usize) += 1;
     }
 
     let mut added_entries = Vec::new();
-
     for trade in imported {
         let entry: JournalEntry = trade.into();
-        let key = (
-            entry.exchange.to_lowercase(),
-            entry.ticker.to_uppercase(),
-            entry.side,
-            entry.timestamp_open,
-            entry.timestamp_close.unwrap_or(0),
-            (entry.entry_price * 100.0).round() as i64,
-            (entry.size * 10000.0).round() as i64,
-        );
-        if seen.insert(key) {
-            added_entries.push(entry);
+        match known.get_mut(&import_key(&entry)) {
+            Some(left) if *left > 0 => *left -= 1,
+            _ => added_entries.push(entry),
         }
     }
 
@@ -741,6 +737,36 @@ mod tests {
         assert!((stats.avg_planned_rr - 2.5).abs() < 1e-4);
         // avg realized: (2.0 + -1.0) / 2 = 0.5
         assert!((stats.avg_realized_rr - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_equal_parts_of_an_order_are_all_imported_once() {
+        let part = |entry_price: f64| exchange::ImportedTrade {
+            exchange: "Binance Linear".into(),
+            ticker: "PEPEUSDT".into(),
+            side: exchange::ImportTradeSide::Long,
+            entry_price,
+            exit_price: 0.0013,
+            size: 1000.0,
+            fee: 0.0,
+            pnl: 0.1,
+            pnl_percent: 8.3,
+            timestamp_open: 1000,
+            timestamp_close: 2000,
+            notes: String::new(),
+        };
+        // Two equal parts, and one that differs in the price by less than a cent.
+        let history = vec![part(0.0012), part(0.0012), part(0.0011)];
+        let mut journal = Vec::new();
+        assert_eq!(
+            deduplicate_and_merge_imported_trades(&mut journal, history.clone()),
+            3
+        );
+        assert_eq!(
+            deduplicate_and_merge_imported_trades(&mut journal, history),
+            0
+        );
+        assert_eq!(journal.len(), 3);
     }
 
     #[test]
